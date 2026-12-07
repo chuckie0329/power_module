@@ -258,6 +258,9 @@ class BleLink:
             await self.client.disconnect()
 
 
+BLE_RECOVERY_DELAYS = (1, 2, 4, 8)
+
+
 class Client:
     def __init__(self, worker):
         self.worker = worker
@@ -275,10 +278,12 @@ class Client:
         self.updating = False
         self.diagnosing = False
         self.relay_epoch = 0
+        self.recovery_task = None
+        self.lost_link = None
         self.state_received = 0.0
 
-    async def connect(self, mode, target, expected_device=None, *, allow_pairing=False):
-        if self.link:
+    async def connect(self, mode, target, expected_device=None, *, allow_pairing=False, recovery=False):
+        if self.link or self.closing or (self.recovery_task and not recovery):
             raise DeviceError("BUSY")
         self.latest = {}
         self.info = {}
@@ -309,6 +314,10 @@ class Client:
                 if (self.link is not link or not isinstance(applied, dict)
                         or any(type(applied.get(k)) is not bool for k in ("enabled", "relay1", "relay2"))):
                     raise DeviceError("LINK_ERROR")
+                measured = reply.get("measured")
+                if recovery and (not isinstance(measured, dict) or measured.get("fresh") is not True
+                                 or self.latest.get("measured", {}).get("fresh") is not True):
+                    raise DeviceError("LINK_ERROR")
             self.info = info
             self.ready = True
             self.monitor = asyncio.create_task(self.monitor_link(link))
@@ -328,6 +337,7 @@ class Client:
 
     async def identify(self, link):
         self.link = link
+        self.lost_link = None
         await link.open(
             lambda line: self.receive(line) if self.link is link else None,
             lambda reason: self.lost(link, reason),
@@ -371,7 +381,8 @@ class Client:
         return request
 
     async def call(self, op, args=None, expected=None):
-        if not self.link:
+        if (not self.link or self.lost_link is self.link
+                or (self.recovery_task and op not in ("get_info", "get_state"))):
             raise DeviceError("LINK_ERROR")
         request = self.request(op, args, expected)
         link = self.link
@@ -658,10 +669,54 @@ class Client:
                     pass
 
     def lost(self, link, reason):
-        if self.link is link and not self.closing:
+        if self.link is not link or self.closing or self.lost_link is link:
+            return
+        self.lost_link = link
+        was_ready = self.ready
+        self.ready = False
+        self.relay_epoch += 1
+        device = self.info.get("device_id")
+        if (was_ready and link.name == "ble" and device and retains_outputs(self.info)
+                and not self.updating and not self.recovery_task
+                and not getattr(self.worker, "suspend_auto_recovery", False)):
+            self.recovery_task = asyncio.create_task(self.recover_ble(link.target, device, reason))
+        else:
             asyncio.create_task(self.close(graceful=False, reason=reason))
 
+    async def recover_ble(self, target, device, reason):
+        self.worker.recovery.emit(True, "蓝牙已断开，正在自动重连；主输出和继电器状态待查。")
+        message = "蓝牙自动重连未成功，请手动连接。"
+        try:
+            await self.close(graceful=False, reason=reason)
+            for delay in BLE_RECOVERY_DELAYS:
+                await asyncio.sleep(delay)
+                try:
+                    async with asyncio.timeout(30):
+                        await self.connect("ble", target, expected_device=device, recovery=True)
+                except DeviceError as error:
+                    if error.code == "OTA_DEVICE":
+                        message = "重连目标不是原设备，已停止。"
+                        break
+                except (BleakError, OSError, TimeoutError):
+                    pass
+                else:
+                    message = "蓝牙已重连并读回状态，监看已恢复；中断的操作不会重放。"
+                    break
+        except asyncio.CancelledError:
+            message = "已取消蓝牙自动重连。"
+            raise
+        finally:
+            self.recovery_task = None
+            self.worker.recovery.emit(False, message)
+
     async def close(self, graceful=True, reason=""):
+        if graceful and self.recovery_task and self.recovery_task is not asyncio.current_task():
+            task = self.recovery_task
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if self.recovery_task is task:
+                self.recovery_task = None
+                self.worker.recovery.emit(False, "已取消蓝牙自动重连。")
         if self.closing or not self.link:
             return
         self.closing = True
@@ -685,13 +740,18 @@ class Client:
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(DeviceError("LINK_ERROR"))
+            cleanup = asyncio.create_task(asyncio.wait_for(link.close(), timeout=5))
             try:
-                await asyncio.wait_for(link.close(), timeout=5)
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await asyncio.gather(cleanup, return_exceptions=True)
+                raise
             except Exception:
                 if not reason:
                     reason = "设备连接已失效"
-            self.closing = False
-            self.worker.disconnected.emit(reason)
+            finally:
+                self.closing = False
+                self.worker.disconnected.emit(reason)
         return not reason
 
 
@@ -699,6 +759,8 @@ class LinkWorker(QObject):
     connected = Signal(object, object)
     info_updated = Signal(object)
     disconnected = Signal(str)
+    recovery = Signal(bool, str)
+    suspend_auto_recovery = False
     state = Signal(object, float, bool)
     notice = Signal(str, str)
     relay_progress = Signal(int, int, int)

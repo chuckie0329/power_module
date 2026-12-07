@@ -3,6 +3,7 @@
 #include "BondRecovery.h"
 #include <Arduino.h>
 #include <cstring>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 
 namespace pm {
@@ -13,9 +14,15 @@ constexpr uint32_t kRssiPeriodMs = 2000;
 // Match NimBLECharacteristic::notify(value, length, connHandle) in the
 // pinned NimBLE-Arduino 2.3.8, but retain the host return code. The notify
 // API consumes the mbuf even on failure; do not free or resubmit it here.
-int notifyWithResult(uint16_t connHandle, uint16_t attribute, const uint8_t* value, size_t length) {
+struct NotifyResult {
+    int rc;
+    bool payloadAllocationFailed;
+};
+
+NotifyResult notifyWithResult(uint16_t connHandle, uint16_t attribute, const uint8_t* value, size_t length) {
     auto* packet = ble_hs_mbuf_from_flat(value, length);
-    return packet ? ble_gattc_notify_custom(connHandle, attribute, packet) : BLE_HS_ENOMEM;
+    return packet ? NotifyResult{ble_gattc_notify_custom(connHandle, attribute, packet), false}
+                  : NotifyResult{BLE_HS_ENOMEM, true};
 }
 }
 
@@ -116,10 +123,13 @@ void BleLink::onDisconnect(NimBLEServer*, NimBLEConnInfo& info, int reason) {
         summary = bleQuality_;
         bleQuality_.finish();
         portEXIT_CRITICAL(&bleQualityLock_);
-        summary.summarize(now, info.getConnInterval(), info.getConnLatency(), info.getConnTimeout(),
-                          [this, now](DiagEvent code, int32_t a, int32_t b) {
-                              diagnostics_.append(now, code, a, b);
-                          });
+        const auto log = [this, now](DiagEvent code, int32_t a, int32_t b) {
+            diagnostics_.append(now, code, a, b);
+        };
+        summary.summarize(now, info.getConnInterval(), info.getConnLatency(), info.getConnTimeout(), log);
+        summary.summarizeNotificationSources(log);
+        // NimBLE deletes its connection (including queued TX mbufs) before GAP_DISCONNECT.
+        logMemory(now, DiagEvent::BleMemoryDisconnectedPool, DiagEvent::BleMemoryDisconnectedHeap);
     }
     diagnostics_.append(now, DiagEvent::GapDisconnect, info.getConnHandle(), reason);
     ESP_LOGI(kBleLog, "GAP disconnect handle=%u reason=%d",
@@ -289,6 +299,8 @@ void BleLink::tick(bool allowAdvertisingRecovery) {
         replyCursor_ = {};
         stateCursor_ = {};
         indicating_ = false;
+        notifyBackoff_.reset();
+        memoryBaselineLogged_ = memoryPressureLogged_ = false;
         lastGeneration_ = generation;
     }
     if (!generation) return;
@@ -317,7 +329,8 @@ void BleLink::reply(Message message, uint32_t generation) {
 }
 
 bool BleLink::wantsState() const {
-    return generation() && secure_.load() && stateSubscribed_.load() && stateMessage_.empty();
+    return generation() && secure_.load() && stateSubscribed_.load() && stateMessage_.empty()
+        && !notifyBackoff_.blocked(millis());
 }
 
 uint16_t BleLink::minStreamMs() const {
@@ -352,10 +365,19 @@ void BleLink::noteIndicationFailure(uint32_t generation) {
     portEXIT_CRITICAL(&bleQualityLock_);
 }
 
-void BleLink::noteNotificationFailure(uint32_t generation, uint32_t when, int rc) {
+void BleLink::noteNotificationFailure(uint32_t generation, uint32_t when, int rc,
+                                      bool payloadAllocationFailed) {
     portENTER_CRITICAL(&bleQualityLock_);
-    bleQuality_.notifyFailed(generation, when, rc);
+    bleQuality_.notifyFailed(generation, when, rc, payloadAllocationFailed);
     portEXIT_CRITICAL(&bleQualityLock_);
+}
+
+void BleLink::logMemory(uint32_t now, DiagEvent pool, DiagEvent heap) {
+    diagnostics_.append(now, pool, os_msys_num_free(), os_msys_count());
+    multi_heap_info_t internal{};
+    heap_caps_get_info(&internal, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    diagnostics_.append(now, heap, static_cast<int32_t>(internal.total_free_bytes),
+                        static_cast<int32_t>(internal.largest_free_block));
 }
 
 void BleLink::sendOne(uint32_t now, uint32_t generation) {
@@ -394,14 +416,31 @@ void BleLink::sendOne(uint32_t now, uint32_t generation) {
         }
         indicating_ = true;
         indicateUntil_ = now + 1500;
-    } else if (!stateMessage_.empty() && due(now, nextNotify_)) {
+    } else if (!stateMessage_.empty() && due(now, nextNotify_) && !notifyBackoff_.blocked(now)) {
+        if (!memoryBaselineLogged_) {
+            memoryBaselineLogged_ = true;
+            logMemory(now, DiagEvent::BleMemoryBaselinePool, DiagEvent::BleMemoryBaselineHeap);
+        }
         const size_t size = fragment(stateCursor_, stateMessage_, frame);
         nextNotify_ = now + (mtu_.load() >= kFastBleMtu ? 10 : 20);
-        const int rc = notifyWithResult(handle, state_->getHandle(), frame, size);
-        if (rc != 0) {
-            noteNotificationFailure(generation, millis(), rc);
+        const auto result = notifyWithResult(handle, state_->getHandle(), frame, size);
+        if (result.rc != 0) {
+            const auto failedAt = millis();
+            noteNotificationFailure(generation, failedAt, result.rc, result.payloadAllocationFailed);
+            if (result.rc == BLE_HS_ENOMEM) {
+                notifyBackoff_.onMemoryPressure(failedAt);
+                // Don't resume old partial status after a pause. The next sample
+                // starts at index zero with a new message number and fresh state.
+                stateMessage_.clear();
+                stateCursor_ = {};
+                if (!memoryPressureLogged_) {
+                    memoryPressureLogged_ = true;
+                    logMemory(failedAt, DiagEvent::BleMemoryPressurePool, DiagEvent::BleMemoryPressureHeap);
+                }
+            }
         } else if (advance(stateCursor_, stateMessage_)) {
             stateMessage_.clear();
+            notifyBackoff_.reset();
         }
     }
 }

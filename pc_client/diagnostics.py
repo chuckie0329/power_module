@@ -24,6 +24,15 @@ EVENTS = {
     11: ("ble_last_rssi", None, None),
     12: ("ble_conn_parameters", None, None),
     13: ("ble_tx_failures", "notification_failures", "indication_failures"),
+    14: ("ble_notify_first_failure", "rc", "age_ms"),
+    15: ("ble_notify_last_failure", "rc", "age_ms"),
+    16: ("ble_notify_failure_split", "payload_allocation_failures", "host_submission_failures"),
+    17: ("ble_memory_baseline_pool", "free_blocks", "total_blocks"),
+    18: ("ble_memory_baseline_heap", "free_bytes", "largest_free_block_bytes"),
+    19: ("ble_memory_pressure_pool", "free_blocks", "total_blocks"),
+    20: ("ble_memory_pressure_heap", "free_bytes", "largest_free_block_bytes"),
+    21: ("ble_memory_disconnected_pool", "free_blocks", "total_blocks"),
+    22: ("ble_memory_disconnected_heap", "free_bytes", "largest_free_block_bytes"),
 }
 TERMINATION_CAUSES = {
     1: "security_rejected",

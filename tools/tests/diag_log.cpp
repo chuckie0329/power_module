@@ -1,5 +1,6 @@
 #include "DiagnosticProtocol.h"
 #include "BleQuality.h"
+#include "BleNotifyBackoff.h"
 #include <cassert>
 #include <climits>
 #include <iostream>
@@ -53,13 +54,26 @@ int main(int argc, char** argv) {
         emitFixture();
         return 0;
     }
+    BleNotifyBackoff backoff;
+    uint32_t now = UINT32_MAX - 50;  // The first deadline straddles rollover.
+    assert(!backoff.blocked(now));
+    for (uint32_t delay : {100u, 200u, 400u, 800u, 1600u, 1600u}) {
+        backoff.onMemoryPressure(now);
+        assert(backoff.blocked(now));
+        assert(backoff.blocked(now + delay - 1));
+        now += delay;
+        assert(!backoff.blocked(now));
+    }
+    backoff.onMemoryPressure(now);
+    backoff.reset();
+    assert(!backoff.blocked(now));
     BleQuality quality;
     quality.begin(2);
     quality.sample(UINT32_MAX - 9, -80);
     quality.sample(4, 127);
     quality.notifyFailed(1, 4, 8);  // Old session: ignored.
     quality.notifyFailed(2, 4, 0);  // Success: ignored.
-    quality.notifyFailed(2, UINT32_MAX - 4, 6);
+    quality.notifyFailed(2, UINT32_MAX - 4, 6, true);
     quality.notifyFailed(2, 8, 7);
     quality.indicateFailed(2);
     quality.finish();
@@ -75,6 +89,9 @@ int main(int argc, char** argv) {
         else { assert(code == DiagEvent::BleNotifyLastFailure && a == 7 && b == 2); }
     });
     assert(summaries == 5);
+    quality.summarizeNotificationSources([](DiagEvent code, int32_t a, int32_t b) {
+        assert(code == DiagEvent::BleNotifyFailureSplit && a == 1 && b == 1);
+    });
     quality.begin(3);
     quality.summarize(50, 12, 0, 200, [](DiagEvent code, int32_t a, int32_t b) {
         if (code == DiagEvent::BleLastRssi) assert(a == 127 && b == -1);

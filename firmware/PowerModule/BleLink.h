@@ -11,6 +11,7 @@
 #include <freertos/queue.h>
 #include "DiagnosticLog.h"
 #include "BleQuality.h"
+#include "BleNotifyBackoff.h"
 #include "Protocol.h"
 
 namespace pm {
@@ -59,7 +60,8 @@ private:
     static void runRecovery(ble_npl_event* event);
     void recover();
     void noteIndicationFailure(uint32_t generation);
-    void noteNotificationFailure(uint32_t generation, uint32_t when, int rc);
+    void noteNotificationFailure(uint32_t generation, uint32_t when, int rc, bool payloadAllocationFailed);
+    void logMemory(uint32_t now, DiagEvent pool, DiagEvent heap);
     static constexpr uint32_t kReasonBits = 3;
     static constexpr uint32_t kReasonMask = (1u << kReasonBits) - 1;
     static constexpr uint32_t kRecoveryPeriodMs = 500;
@@ -105,6 +107,9 @@ private:
     uint32_t indicateUntil_ = 0;
     uint32_t nextNotify_ = 0;
     uint32_t stateUntil_ = 0;
+    BleNotifyBackoff notifyBackoff_;
+    bool memoryBaselineLogged_ = false;  // Loop task only.
+    bool memoryPressureLogged_ = false;  // Loop task only.
 };
 
 }  // namespace pm

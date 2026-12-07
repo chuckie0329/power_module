@@ -1,7 +1,7 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QHBoxLayout,
-    QFormLayout, QHeaderView, QLabel, QLineEdit, QPushButton, QSpinBox, QTableWidget, QVBoxLayout,
+    QFormLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QPushButton, QSpinBox, QTableWidget, QVBoxLayout,
 )
 
 from pc_client.relay_sequence import (
@@ -124,12 +124,12 @@ class RelaySequenceDialog(QDialog):
 
     def add_relay_name(self):
         editor = self.parent()
-        editor.edit_relay_names()
+        renamed = editor.edit_relay_names() or {}
         self.relay_names = list(editor.relay_names.names)
         for row in range(self.table.rowCount()):
             for col in (1, 3):
                 target = self.table.cellWidget(row, col)
-                self.populate_names(target, target.currentData())
+                self.populate_names(target, renamed.get(target.currentData(), target.currentData()))
 
     def step(self, row):
         delay = self.table.cellWidget(row, 0)
@@ -188,12 +188,15 @@ class RelaySequenceDialog(QDialog):
 
 
 class RelayNamesDialog(QDialog):
-    def __init__(self, settings, save, parent=None):
+    def __init__(self, settings, save, parent=None, *, save_changes=None):
         super().__init__(parent)
         self.setWindowTitle("继电器名称与接线")
         self.resize(430, 230)
         self.names = settings.names
         self.save_callback = save
+        self.save_changes = save_changes
+        self.origins = {name: name for name in settings.names}
+        self.renamed = {}
         layout = QVBoxLayout(self)
         note = QLabel("按实际接线为 K1、K2 选择名称。换线后只改这里；保存不会操作设备。")
         note.setWordWrap(True)
@@ -203,6 +206,8 @@ class RelayNamesDialog(QDialog):
         form.addRow("K1", self.ports[0])
         form.addRow("K2", self.ports[1])
         layout.addLayout(form)
+        self.catalog = QComboBox()
+        self.catalog.setAccessibleName("管理继电器名称")
         self.populate(settings.bindings)
         add_row = QHBoxLayout()
         self.new_name = QLineEdit()
@@ -216,6 +221,14 @@ class RelayNamesDialog(QDialog):
         self.new_name.returnPressed.connect(self.add_name)
         add_row.addWidget(add)
         layout.addLayout(add_row)
+        manage = QHBoxLayout()
+        manage.addWidget(self.catalog, 1)
+        for caption, action in (("修改名称…", self.rename_name), ("删除名称", self.delete_name)):
+            control = QPushButton(caption)
+            control.setAutoDefault(False)
+            control.clicked.connect(action)
+            manage.addWidget(control)
+        layout.addLayout(manage)
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
@@ -229,7 +242,12 @@ class RelayNamesDialog(QDialog):
             actions.addWidget(button)
         layout.addLayout(actions)
 
-    def populate(self, bindings):
+    def populate(self, bindings, selection=None):
+        selection = selection or self.catalog.currentData()
+        self.catalog.clear()
+        for name in self.names:
+            self.catalog.addItem(name, name)
+        self.catalog.setCurrentIndex(max(0, self.catalog.findData(selection)))
         for port, name in zip(self.ports, bindings):
             port.clear()
             port.addItem("未绑定", None)
@@ -249,13 +267,53 @@ class RelayNamesDialog(QDialog):
             return
         selected = self.bindings()
         self.names = settings.names
-        self.populate(selected)
+        self.origins[value] = None
+        self.populate(selected, value)
         self.new_name.clear()
         self.status.setText(f"已添加「{value}」，保存后生效。")
 
+    def rename_name(self):
+        old = self.catalog.currentData()
+        if old is None:
+            return
+        value, ok = QInputDialog.getText(self, "修改继电器名称", "新名称：", text=old)
+        if not ok or old == value.strip():
+            return
+        value = value.strip()
+        try:
+            settings = RelayNames(tuple(value if n == old else n for n in self.names),
+                                  tuple(value if n == old else n for n in self.bindings()))
+        except ValueError as error:
+            self.status.setText(str(error))
+            return
+        self.origins[value] = self.origins.pop(old)
+        self.names = settings.names
+        self.populate(settings.bindings, value)
+        self.status.setText("保存时会保留接线绑定，并更新本程序目录中引用旧名称的时序。")
+
+    def delete_name(self):
+        old = self.catalog.currentData()
+        if old is None:
+            return
+        ports = [f"K{i}" for i, n in enumerate(self.bindings(), 1) if n == old]
+        if ports:
+            self.status.setText(f"「{old}」仍绑定到 {'、'.join(ports)}，请先解除绑定或改选其他名称。")
+            return
+        self.origins.pop(old)
+        self.names = tuple(n for n in self.names if n != old)
+        self.populate(self.bindings())
+        self.status.setText(f"已从列表移除「{old}」，保存时会检查是否还有时序引用。")
+
     def save(self):
         try:
-            self.save_callback(RelayNames(self.names, self.bindings()))
+            config = RelayNames(self.names, self.bindings())
+            renamed = {original: name for name, original in self.origins.items()
+                       if original is not None and original != name}
+            if self.save_changes is None:
+                self.save_callback(config)
+            else:
+                self.save_changes(config, renamed)
+            self.renamed = renamed
         except (OSError, ValueError) as error:
             self.status.setText(str(error))
             return

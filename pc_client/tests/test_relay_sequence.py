@@ -276,8 +276,8 @@ class SequenceUi(unittest.TestCase):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, self.temp.name)
-        self.window = Window()
-        self.window.sequence_store = SequenceStore(Path(self.temp.name) / "sequences")
+        with patch("pc_client.app.sequence_directory", return_value=Path(self.temp.name) / "sequences"):
+            self.window = Window()
         self.window.refresh_sequence_selector()
         self.window.show()
         self.addCleanup(self.close)
@@ -321,8 +321,45 @@ class SequenceUi(unittest.TestCase):
             submit.assert_not_called()
         self.assertEqual(w.relay_names.bindings, ("启动", "RESET"))
         self.assertIn("启动", w.relay[1].text())
-        settings = QSettings(w.group_settings.fileName(), QSettings.Format.IniFormat)
-        self.assertEqual(RelayNames.decode(settings.value("relays/names_and_bindings")), w.relay_names)
+        self.assertEqual(RelayNames.decode(w.relay_names_path.read_bytes()), w.relay_names)
+        self.assertEqual(w.relay_names_path.parent, w.sequence_store.directory.parent)
+
+    def test_rename_preserves_binding_and_updates_saved_sequence(self):
+        w = self.window
+        w.save_relay_names(RelayNames(("BOOT", "RESET"), ("BOOT", "RESET")))
+        w.sequence_store.save("启动", (RelayStep(0, None, None, named=(("BOOT", True),)),))
+        dialog = RelayNamesDialog(w.relay_names, w.save_relay_names, w, save_changes=w.save_relay_catalog)
+        with patch("pc_client.relay_dialog.QInputDialog.getText", return_value=("下载", True)):
+            dialog.rename_name()
+        self.assertEqual(w.sequence_store.load("启动")[0].named, (("BOOT", True),))
+        dialog.save()
+        self.assertEqual(w.relay_names.bindings, ("下载", "RESET"))
+        self.assertEqual(w.sequence_store.load("启动")[0].named, (("下载", True),))
+
+    def test_delete_blocks_bound_or_referenced_names(self):
+        w = self.window
+        w.save_relay_names(RelayNames(("BOOT", "RESET"), ("BOOT", None)))
+        w.sequence_store.save("启动", (RelayStep(0, None, None, named=(("RESET", True),)),))
+        dialog = RelayNamesDialog(w.relay_names, w.save_relay_names, w, save_changes=w.save_relay_catalog)
+        dialog.delete_name()
+        self.assertIn("K1", dialog.status.text())
+        dialog.catalog.setCurrentIndex(1)
+        dialog.delete_name()
+        dialog.save()
+        self.assertIn("启动", dialog.status.text())
+        self.assertIn("RESET", w.relay_names.names)
+
+    def test_migrate_legacy_once_and_never_override_local(self):
+        w = self.window
+        config = RelayNames(("BOOT",), ("BOOT", None))
+        w.group_settings.setValue("relays/names_and_bindings", config.encode())
+        self.assertEqual(w.load_relay_names(), config)
+        self.assertTrue(w.relay_names_path.is_file())
+        w.group_settings.setValue("relays/names_and_bindings", RelayNames().encode())
+        self.assertEqual(w.load_relay_names(), config)
+        w.relay_names_path.write_text("{")
+        self.assertEqual(w.load_relay_names(), RelayNames())
+        self.assertIn("不会自动回退", w.relay_names_error)
 
     def test_editor_preserves_step_table_saves_to_fixed_directory(self):
         w = self.window

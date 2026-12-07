@@ -12,6 +12,7 @@ public:
     void begin(uint32_t session) {
         session_ = session;
         notifyFailures_ = indicateFailures_ = 0;
+        payloadFailures_ = hostFailures_ = 0;
         haveRssi_ = false;
     }
 
@@ -26,12 +27,19 @@ public:
         if (session && session == session_ && indicateFailures_ < INT32_MAX) ++indicateFailures_;
     }
 
-    void notifyFailed(uint32_t session, uint32_t when, int32_t rc) {
+    void notifyFailed(uint32_t session, uint32_t when, int32_t rc, bool payloadAllocationFailed = false) {
         if (!session || session != session_ || rc == 0) return;
         const Failure failure{when, rc};
         if (!notifyFailures_) firstNotifyFailure_ = failure;
         lastNotifyFailure_ = failure;
         if (notifyFailures_ < INT32_MAX) ++notifyFailures_;
+        auto& sourceCount = payloadAllocationFailed ? payloadFailures_ : hostFailures_;
+        if (sourceCount < INT32_MAX) ++sourceCount;
+    }
+
+    template<class Sink>
+    void summarizeNotificationSources(Sink sink) const {
+        if (notifyFailures_) sink(DiagEvent::BleNotifyFailureSplit, payloadFailures_, hostFailures_);
     }
 
     void finish() { session_ = 0; }
@@ -64,6 +72,8 @@ private:
     uint32_t rssiAt_ = 0;
     int32_t notifyFailures_ = 0;
     int32_t indicateFailures_ = 0;
+    int32_t payloadFailures_ = 0;
+    int32_t hostFailures_ = 0;
     int8_t rssiDbm_ = 0;
     bool haveRssi_ = false;
 };

@@ -2,7 +2,7 @@
 import json
 import sys
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -213,6 +213,28 @@ class SequenceStore:
         if path.is_symlink():
             raise ValueError("不支持加载链接文件。")
         return load_sequence(path)
+
+    def name_changes(self, renamed, deleted):
+        """Plan edits without modifying files. A referenced name cannot be deleted."""
+        edits = []
+        used = {}
+        for name in self.names():
+            try:
+                steps = self.load(name)
+            except (OSError, ValueError) as error:
+                raise ValueError(f"暂不能整理名称：无法检查时序「{name}」：{error}") from error
+            references = {n for step in steps for n, _ in step.named}
+            for relay in sorted(deleted & references):
+                used.setdefault(relay, []).append(name)
+            if references.intersection(renamed):
+                updated = tuple(replace(step, named=tuple((renamed.get(n, n), v)
+                                for n, v in step.named)) for step in steps)
+                edits.append((name, steps, validate_steps(updated)))
+        if used:
+            details = "；".join(f"「{relay}」用于 " + "、".join(files)
+                                for relay, files in used.items())
+            raise ValueError(f"删除前请先修改引用该名称的时序：{details}")
+        return edits
 
     def save(self, name, steps, original=None):
         name = name.strip()

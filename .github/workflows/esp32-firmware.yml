@@ -2,7 +2,7 @@ name: ESP32 firmware
 
 on:
   push:
-    branches: [ci/fw-v1.2.6, ship/fw-v1.2.6]
+    branches: [ci/fw-v1.2.7, ship/fw-v1.2.7]
 
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -I "$RUNNER_TEMP/ArduinoJson-7.4.2/src" -I firmware/PowerModule tools/tests/diag_log.cpp firmware/PowerModule/Protocol.cpp -o "$RUNNER_TEMP/diag-log"
           "$RUNNER_TEMP/diag-log"
           python3 -m tools.tests.check_diagnostics_contract "$RUNNER_TEMP/diag-log"
-          python3 -m tools.tests.check_firmware_release "$RUNNER_TEMP/reconnect-encoder" "$RUNNER_TEMP/esp32/PowerModule.ino.bin" 1.2.6
+          python3 -m tools.tests.check_firmware_release "$RUNNER_TEMP/reconnect-encoder" "$RUNNER_TEMP/esp32/PowerModule.ino.bin" 1.2.7
           mkdir -p dist
           cp "$RUNNER_TEMP/esp32/PowerModule.ino.bin" dist/PowerModule-ESP32.bin
           version="$(python3 -c 'from pc_client.firmware_update import FirmwareImage; print(FirmwareImage.load("dist/PowerModule-ESP32.bin").version)')"
@@ -47,7 +47,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ship/fw-v1.2.6'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ship/fw-v1.2.7'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -66,19 +66,19 @@ jobs:
           set -euo pipefail
           version="$(python3 -c 'from pc_client.firmware_update import FirmwareImage; print(FirmwareImage.load("dist/PowerModule-ESP32.bin").version)')"
           tag="fw-v$version"
-          test "$tag" = fw-v1.2.6
+          test "$tag" = fw-v1.2.7
           test "ship/$tag" = "$GITHUB_REF_NAME"
           test "$GITHUB_SHA" = "$(git ls-remote origin refs/heads/main | cut -f1)"
           (cd dist; sha256sum PowerModule-ESP32.bin PowerModule-ESP32.hex > SHA256SUMS.txt)
           gh release create "$tag" dist/PowerModule-ESP32.bin dist/PowerModule-ESP32.hex dist/SHA256SUMS.txt \
             --target "$GITHUB_SHA" --latest=false --title "PowerModule ESP32 v$version" \
-            --notes "USB 诊断新增每次连接的首次和末次通知发送失败原始错误码及距断开时长。未调整蓝牙参数、重试节奏或重连逻辑；PC v1.0.10 可直接导出。BIN 用于客户端 OTA，HEX 用于 UART0 串口烧录。升级前关闭主输出和两路继电器。"
+            --notes "BLE 状态通知遇到缓冲不足时退避，避免持续重试旧数据；命令应答优先。USB 诊断增加发送失败来源及内存快照，建议搭配客户端 v1.2.1。BIN 用于客户端 OTA，HEX 用于 UART0 串口烧录。升级前关闭主输出和两路继电器。"
 
       - name: Verify public OTA and UART images and checksums
         shell: bash
         run: |
           set -euo pipefail
-          base="https://github.com/$GITHUB_REPOSITORY/releases/download/fw-v1.2.6"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/fw-v1.2.7"
           mkdir -p verification
           curl -fsSL --retry 5 --retry-all-errors "$base/PowerModule-ESP32.bin" -o verification/PowerModule-ESP32.bin
           curl -fsSL --retry 5 --retry-all-errors "$base/PowerModule-ESP32.hex" -o verification/PowerModule-ESP32.hex

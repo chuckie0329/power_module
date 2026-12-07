@@ -12,6 +12,10 @@ enum class DiagEvent : uint8_t {
     Termination, StaleHandle, AdvertisingRetry, SecurityStartFailed, DisconnectRequested,
     BleLastRssi = 11, BleConnectionParameters, BleTxFailures,
     BleNotifyFirstFailure = 14, BleNotifyLastFailure,
+    BleNotifyFailureSplit = 16,
+    BleMemoryBaselinePool = 17, BleMemoryBaselineHeap,
+    BleMemoryPressurePool = 19, BleMemoryPressureHeap,
+    BleMemoryDisconnectedPool = 21, BleMemoryDisconnectedHeap,
 };
 
 struct DiagnosticRecord {

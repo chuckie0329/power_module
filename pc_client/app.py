@@ -209,6 +209,8 @@ class Window(QMainWindow):
         self.worker.connected.connect(self.connected)
         self.worker.info_updated.connect(self.update_info)
         self.worker.disconnected.connect(self.disconnected)
+        self.worker.recovery.connect(self.ble_recovery_changed)
+        self.ble_recovering = False
         self.worker.state.connect(self.state_read)
         self.worker.finished.connect(self.finished)
         self.worker.relay_progress.connect(self.relay_progress)
@@ -232,11 +234,9 @@ class Window(QMainWindow):
         self.tray = None
         self.hidden_chart_dialog = None
         self.update_dialog = None
-        try:
-            self.relay_names = RelayNames.decode(self.group_settings.value(RELAY_NAMES_KEY, ""))
-        except (TypeError, ValueError, RecursionError):
-            self.relay_names = RelayNames()
         self.sequence_store = SequenceStore(sequence_directory())
+        self.relay_names_error = ""
+        self.relay_names = self.load_relay_names()
         self.loaded_sequence = None
         self.relay_cancel = Event()
         self.diagnostic_path = None
@@ -619,7 +619,9 @@ class Window(QMainWindow):
     def toggle_connection(self):
         if self.pc_handoff:
             return
-        if self.info:
+        if getattr(self, "ble_recovering", False):
+            self.launch("disconnect", self.worker.client.close())
+        elif self.info:
             self.cancel_relay_sequence()
             self.announce("正在断开…")
             self.launch("disconnect", self.worker.client.close())
@@ -650,7 +652,7 @@ class Window(QMainWindow):
                     or self.state.get("measured", {}).get("fresh") is not True
                     or not all(applied.get(key) is False for key in ("enabled", "relay1", "relay2"))):
                 return "旧固件断开时可能关断输出。请先确认主输出和两路继电器均已关闭，再升级客户端。"
-        if self.jobs or self.exit_requested or self.pc_handoff:
+        if self.jobs or self.exit_requested or self.pc_handoff or getattr(self, "ble_recovering", False):
             return "请等待当前设备操作完成后再升级客户端。"
         if self.info and self.connect_target is None:
             return "无法确定当前设备的连接地址，请先手动重连。"
@@ -661,6 +663,7 @@ class Window(QMainWindow):
             done(None, problem)
             return
         self.pc_handoff = True
+        self.worker.suspend_auto_recovery = True
         self.setEnabled(False)
         self.saved_pc_resume = None
         self.render()
@@ -697,6 +700,7 @@ class Window(QMainWindow):
 
     def finish_pc_switch_recovery(self, done, error):
         self.pc_handoff = False
+        self.worker.suspend_auto_recovery = False
         self.setEnabled(True)
         self.render()
         done(error)
@@ -855,10 +859,20 @@ class Window(QMainWindow):
         self.state_read(state, time.monotonic(), False)
         if "固件升级" not in self.jobs:
             self.announce("设备已连接，可以直接操作。" if info.get("direct_control") else ERRORS["FIRMWARE_UPDATE"])
-        self.update_sampling()
+        if not self.ble_recovering:
+            self.update_sampling()
+
+    @Slot(bool, str)
+    def ble_recovery_changed(self, active, message):
+        self.ble_recovering = active
+        if active:
+            self.cancel_relay_sequence()
+        self.announce(message, not active and not self.info and "取消" not in message)
+        self.render()
 
     @Slot(str)
     def disconnected(self, reason):
+        self.cancel_relay_sequence()
         hold = retains_outputs(self.info)
         self.info, self.state = {}, {}
         if self.update_dialog is not None:
@@ -867,7 +881,7 @@ class Window(QMainWindow):
         self.current_group = None
         self.history.pause()
         self.load_group_details()
-        if "固件升级" not in self.jobs:
+        if "固件升级" not in self.jobs and not self.ble_recovering:
             message = reason.rstrip("。") + "。" if reason else "设备已断开。"
             if hold:
                 message += "主输出和继电器由设备保持。"
@@ -1206,17 +1220,93 @@ class Window(QMainWindow):
     def edit_relay_names(self):
         if RELAY_SEQUENCE in self.jobs or self.exit_requested or self.pc_handoff:
             return
-        RelayNamesDialog(self.relay_names, self.save_relay_names, self).exec()
+        dialog = RelayNamesDialog(self.relay_names, self.save_relay_names, self,
+                                  save_changes=self.save_relay_catalog)
+        if self.relay_names_error:
+            dialog.status.setText(self.relay_names_error)
+        return dialog.renamed if dialog.exec() == QDialog.DialogCode.Accepted else {}
+
+    @property
+    def relay_names_path(self):
+        return self.sequence_store.directory.parent / "relay-names.json"
+
+    def load_relay_names(self):
+        path = self.relay_names_path
+        try:
+            with path.open("rb") as source:
+                data = source.read(65537)
+            if len(data) > 65536:
+                raise ValueError("配置文件过大")
+            return RelayNames.decode(data)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, RecursionError):
+            self.relay_names_error = "无法读取程序目录的继电器名称配置。请检查 relay-names.json，不会自动回退到旧接线绑定。"
+            return RelayNames()
+        legacy = self.group_settings.value(RELAY_NAMES_KEY, "")
+        if not legacy:
+            return RelayNames()
+        try:
+            config = RelayNames.decode(legacy)
+            self.write_relay_names(config)
+            return config
+        except (OSError, ValueError, TypeError, RecursionError):
+            self.relay_names_error = "无法迁移旧绑定：请确认程序目录可写，然后核对继电器接线。"
+            return RelayNames()
+
+    def write_relay_names(self, config):
+        path = self.relay_names_path
+        if path.is_symlink():
+            raise OSError("不支持把继电器名称配置保存到链接文件。")
+        data = (config.encode() + "\n").encode("utf-8")
+        file = QSaveFile(str(path))
+        file.setDirectWriteFallback(False)
+        if not file.open(QIODevice.OpenModeFlag.WriteOnly):
+            raise OSError("无法写入 relay-names.json，请将客户端放到可写目录。")
+        if file.write(data) != len(data):
+            file.cancelWriting()
+            raise OSError("写入继电器名称配置失败。")
+        if not file.commit():
+            raise OSError("保存继电器名称配置失败。")
 
     def save_relay_names(self, config):
         if RELAY_SEQUENCE in self.jobs or self.exit_requested or self.pc_handoff:
             raise ValueError("时序运行中或客户端正在退出，不能修改绑定。")
-        self.group_settings.setValue(RELAY_NAMES_KEY, config.encode())
-        self.group_settings.sync()
-        if self.group_settings.status() != QSettings.Status.NoError:
-            raise OSError("未能保存继电器名称设置。")
+        self.write_relay_names(config)
         self.relay_names = config
+        self.relay_names_error = ""
         self.render()
+
+    def save_relay_catalog(self, config, renamed):
+        if RELAY_SEQUENCE in self.jobs or self.exit_requested or self.pc_handoff:
+            raise ValueError("时序运行中或客户端正在退出，不能修改绑定。")
+        deleted = set(self.relay_names.names) - set(config.names) - renamed.keys()
+        if not (renamed or deleted):
+            self.save_relay_names(config)
+            return
+        edits = self.sequence_store.name_changes(renamed, deleted)
+        written = []
+        try:
+            for name, original, updated in edits:
+                if self.sequence_store.load(name) != original:
+                    raise ValueError(f"时序「{name}」已被修改，请重新打开后再试。")
+                self.sequence_store.save(name, updated, name)
+                written.append((name, original, updated))
+            self.save_relay_names(config)
+        except (OSError, ValueError):
+            failed = []
+            for name, original, updated in reversed(written):
+                try:
+                    if self.sequence_store.load(name) != updated:
+                        raise ValueError("时序已变化")
+                    self.sequence_store.save(name, original, name)
+                except (OSError, ValueError):
+                    failed.append(name)
+            self.refresh_sequence_selector()
+            if failed:
+                raise OSError("未保存名称，以下时序无法复原，请先检查：" + "、".join(failed)) from None
+            raise
+        self.refresh_sequence_selector()
 
     def refresh_sequence_selector(self, selected=None):
         selected = selected or self.sequence_selector.currentData()
@@ -1413,11 +1503,11 @@ class Window(QMainWindow):
         busy = bool(self.jobs - {DIAGNOSTIC_ACTION})
         link_pending = bool(self.jobs & {"scan", "connect", "disconnect", "固件升级"})
         link_pending = link_pending or self.pc_handoff
-        self.transport.setEnabled(not connected and not link_pending)
-        self.target.setEnabled(not connected and not link_pending)
-        self.refresh.setEnabled(not connected and not link_pending)
-        self.connect_button.setEnabled(not link_pending and (connected or self.target.count() > 0))
-        self.connect_button.setText("断开" if connected else "连接")
+        self.transport.setEnabled(not connected and not link_pending and not self.ble_recovering)
+        self.target.setEnabled(not connected and not link_pending and not self.ble_recovering)
+        self.refresh.setEnabled(not connected and not link_pending and not self.ble_recovering)
+        self.connect_button.setEnabled(not link_pending and (self.ble_recovering or connected or self.target.count() > 0))
+        self.connect_button.setText("取消重连" if self.ble_recovering else "断开" if connected else "连接")
         self.float_button.setEnabled(not self.exit_requested
                                      and not self.jobs & {"固件升级", "disconnect", RELAY_SEQUENCE})
         self.render_relay_sequence()
@@ -1472,7 +1562,7 @@ class Window(QMainWindow):
                 "备注  " + " ".join(selected_note.splitlines()), Qt.TextElideMode.ElideRight, self.group_note.width(),
             ))
             self.group_note.setToolTip(selected_tooltip)
-        normal_control = direct and active and not busy and not self.pc_handoff
+        normal_control = direct and active and not busy and not self.pc_handoff and not self.ble_recovering
         group_ready = enabled is not None and group_index >= 0
         self.group_selector.setEnabled(bool(self.group_switch_available()))
         self.group_edit.setEnabled(connected and group_ready and not busy and not self.pc_handoff)
@@ -1599,7 +1689,7 @@ class Window(QMainWindow):
             self.cancel_firmware_update()
             event.ignore()
             return
-        if self.info or "disconnect" in self.jobs:
+        if self.info or self.ble_recovering or "disconnect" in self.jobs:
             self.exit_requested = True
             event.ignore()
             if "disconnect" not in self.jobs:
@@ -1634,6 +1724,7 @@ def main():
         return app.exec()
     if handoff:
         window.pc_handoff = True
+        window.worker.suspend_auto_recovery = True
         window.setEnabled(False)
         window.announce("正在完成客户端切换…")
         timer = QTimer(window)
@@ -1653,6 +1744,7 @@ def main():
                 app.exit(1)
                 return
             window.pc_handoff = False
+            window.worker.suspend_auto_recovery = False
             window.setEnabled(True)
             if state == "complete" and handoff.legacy:
                 window.announce("已恢复 PowerModule-PC.exe。下次请从原快捷方式启动。")
