@@ -18,6 +18,8 @@ from pc_client.diagnostics import ACTION as DIAGNOSTIC_ACTION, serialize as seri
 from pc_client.firmware_update import FirmwareImage, MIN_FIRMWARE_VERSION
 from pc_client.floating import FloatingPanel
 from pc_client.history import PowerHistory, normalize_measurements
+from pc_client.mcp_control import ARM_SECONDS, McpControl
+from pc_client.mcp_server import ToolError
 from pc_client.pc_upgrade import pending_handoff, run_upgrade_worker, smoke_handoff, smoke_startup
 from pc_client.relay_dialog import RelayNamesDialog, RelaySequenceDialog
 from pc_client.relay_sequence import RelayNames, SequenceStore, output_profile, resolve_steps, sequence_directory
@@ -60,6 +62,7 @@ ERRORS = {
     "BAD_VERSION": "该端口返回了不兼容的协议。",
     "INITIALIZING": "等待 SX150C 完成状态同步。",
     "LINK_ERROR": "设备连接已失效。",
+    "MCP_CONTEXT_CHANGED": "MCP 连接、实机读回或授权状态已改变；未继续执行。",
     "RELAY_STOPPED": "已按请求停止。",
     "RELAY_NOT_READY": "设备状态不再满足运行条件。",
     "RELAY_OUTPUT_CHANGED": "主输出状态或设备设定有变化，未继续执行。",
@@ -244,6 +247,7 @@ class Window(QMainWindow):
         self.saved_pc_resume = None
         self.connect_target = None
         self.switch_done = None
+        self.mcp = McpControl(self)
 
         page = QWidget()
         page.setObjectName("page")
@@ -346,8 +350,88 @@ class Window(QMainWindow):
         details.addWidget(version)
         self.output_badge = label("主输出状态未知", "pill")
         details.addWidget(self.output_badge)
+        self.mcp_button = QPushButton("MCP")
+        self.mcp_button.setAccessibleName("本机 MCP 服务")
+        self.mcp_menu = QMenu(self)
+        self.mcp_toggle = self.mcp_menu.addAction("启动本机 MCP", self.toggle_mcp)
+        self.mcp_copy_token = self.mcp_menu.addAction("复制会话令牌", self.copy_mcp_token)
+        self.mcp_copy_config = self.mcp_menu.addAction("复制 Codex 配置", self.copy_mcp_config)
+        self.mcp_control = self.mcp_menu.addAction("临时允许硬件控制", self.toggle_mcp_control)
+        self.mcp_button.setMenu(self.mcp_menu)
+        details.addWidget(self.mcp_button)
         header.addLayout(details)
         return frame
+
+    def toggle_mcp(self):
+        if self.mcp.server is None:
+            if self.exit_requested or self.pc_handoff:
+                return
+            try:
+                self.mcp.start(PC_VERSION)
+            except OSError:
+                self.announce("无法启动 MCP，请确认本机 8765 端口未被其他程序占用。", True)
+                return
+            self.announce(f"本机 MCP 已启动：{self.mcp.server.url}（只读）")
+        else:
+            self.mcp.shutdown()
+            self.announce("MCP 已关闭；不会自动关闭主输出或释放继电器。")
+        self.render()
+
+    def copy_mcp_token(self):
+        if self.mcp.server is not None:
+            QApplication.clipboard().setText(self.mcp.server.token)
+            self.announce("会话令牌已复制；请勿发到聊天或写进项目。")
+
+    def copy_mcp_config(self):
+        if self.mcp.server is not None:
+            QApplication.clipboard().setText(
+                f'[mcp_servers.powermodule]\nurl = "{self.mcp.server.url}"\n'
+                'bearer_token_env_var = "POWERMODULE_MCP_TOKEN"\n')
+            self.announce("Codex 配置已复制。")
+
+    def toggle_mcp_control(self):
+        if self.mcp.arm_key is not None:
+            self.revoke_mcp_control()
+            return
+        if self.mcp.server is None:
+            return
+        try:
+            original = self.mcp.ready_key()
+            service = self.mcp.generation
+            yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+            explanation = (f"允许持有本次 MCP 令牌的本机程序控制设备 {original[3]}，"
+                           f"最长 {ARM_SECONDS // 60} 分钟。\n\n"
+                           "它们可以按名称开关继电器、开关主输出或运行本地时序。"
+                           "请先核对接线、输出设定和保护阈值。"
+                           "撤销、断连或超时只停止后续动作，不会自动关断。")
+            if QMessageBox.question(self, "允许本机 MCP 控制？", explanation, yes | no, no) != yes:
+                return
+            if service is not self.mcp.generation or original != self.mcp.ready_key():
+                raise ToolError("连接已改变，请重新确认。")
+            self.mcp.arm()
+        except ToolError as problem:
+            self.announce(str(problem), True)
+        else:
+            self.announce("已临时允许 MCP 控制。可随时从 MCP 菜单或托盘撤销。")
+        self.render()
+
+    def revoke_mcp_control(self):
+        self.mcp.revoke()
+        self.announce("MCP 已恢复只读；不会自动关闭主输出或释放继电器。")
+        self.render()
+
+    def render_mcp(self):
+        self.mcp.tick()
+        live, armed = self.mcp.server is not None, self.mcp.armed()
+        self.mcp_button.setText("MCP 控制" if armed else "MCP 只读" if live else "MCP")
+        self.mcp_toggle.setText("停止本机 MCP" if live else "启动本机 MCP")
+        self.mcp_copy_token.setEnabled(live)
+        self.mcp_copy_config.setEnabled(live)
+        self.mcp_control.setText("立即撤销硬件控制" if armed else "临时允许硬件控制")
+        self.mcp_control.setEnabled(live and (armed or (bool(self.info) and not self.ble_recovering
+                                                       and not self.relay_sequence_blocker())))
+        if self.tray is not None:
+            self.tray_mcp_revoke.setEnabled(armed)
 
     def show_floating(self):
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -364,6 +448,7 @@ class Window(QMainWindow):
             self.tray.setToolTip("直流电源控制台")
             self.tray_menu = QMenu(self)
             self.tray_menu.addAction("恢复主窗口", self.restore_main)
+            self.tray_mcp_revoke = self.tray_menu.addAction("撤销 MCP 硬件控制", self.revoke_mcp_control)
             self.tray.setContextMenu(self.tray_menu)
             self.tray.activated.connect(self.tray_activated)
         self.render()
@@ -622,6 +707,7 @@ class Window(QMainWindow):
         if getattr(self, "ble_recovering", False):
             self.launch("disconnect", self.worker.client.close())
         elif self.info:
+            self.mcp.revoke()
             self.cancel_relay_sequence()
             self.announce("正在断开…")
             self.launch("disconnect", self.worker.client.close())
@@ -662,6 +748,7 @@ class Window(QMainWindow):
         if problem := self.pc_upgrade_blocker():
             done(None, problem)
             return
+        self.mcp.shutdown()
         self.pc_handoff = True
         self.worker.suspend_auto_recovery = True
         self.setEnabled(False)
@@ -821,6 +908,7 @@ class Window(QMainWindow):
         if not self.firmware_upgrade_allowed() or identity != (
                 self.info.get("device_id"), self.info.get("firmware")):
             return False
+        self.mcp.revoke()
         self.update_cancel = Event()
         self.launch("固件升级", self.worker.client.update_firmware(image, self.update_cancel.is_set))
         self.show_update_progress(0, len(image.data), "transfer")
@@ -866,12 +954,14 @@ class Window(QMainWindow):
     def ble_recovery_changed(self, active, message):
         self.ble_recovering = active
         if active:
+            self.mcp.revoke()
             self.cancel_relay_sequence()
         self.announce(message, not active and not self.info and "取消" not in message)
         self.render()
 
     @Slot(str)
     def disconnected(self, reason):
+        self.mcp.revoke()
         self.cancel_relay_sequence()
         hold = retains_outputs(self.info)
         self.info, self.state = {}, {}
@@ -1424,28 +1514,30 @@ class Window(QMainWindow):
         return ""
 
     @Slot(object)
-    def start_relay_sequence(self, steps):
+    def start_relay_sequence(self, steps, *, guard=None):
         try:
             steps = resolve_steps(steps, self.relay_names)
         except ValueError as error:
             self.sequence_status.setText(str(error))
-            return
+            return False
         problem = self.relay_sequence_blocker()
         if problem:
             self.sequence_status.setText(problem)
-            return
+            return False
         device = self.info["device_id"]
         opens_output = any(step.output is True for step in steps)
         profile = output_profile(self.state) if opens_output else None
         applied_enabled = self.state.get("applied", {}).get("enabled")
         if opens_output and (profile is None or type(applied_enabled) is not bool):
             self.sequence_status.setText("未确认设备的输出设定，时序未启动。")
-            return
+            return False
         self.relay_cancel = Event()
         self.sequence_status.setText("正在启动时序…")
         self.launch(RELAY_SEQUENCE, self.worker.client.run_relay_sequence(
             device, steps, self.relay_cancel.is_set, profile, applied_enabled,
+            guard=guard,
         ))
+        return True
 
     @Slot()
     def cancel_relay_sequence(self):
@@ -1456,11 +1548,13 @@ class Window(QMainWindow):
 
     @Slot(int, int, int)
     def relay_progress(self, index, total, wait_ms):
+        self.mcp.progress(index)
         if RELAY_SEQUENCE in self.jobs and not self.relay_cancel.is_set():
             self.sequence_status.setText(f"第 {index}/{total} 步 · 等待 {wait_ms} 毫秒后执行")
 
     def finish_relay_sequence(self, result, error):
         result = result or {}
+        self.mcp.finish(result, error)
         problem = error or result.get("error")
         if problem:
             message = f"时序已停止，完整执行 {result.get('done', 0)} 步。{error_text(problem)}"
@@ -1511,6 +1605,7 @@ class Window(QMainWindow):
         self.float_button.setEnabled(not self.exit_requested
                                      and not self.jobs & {"固件升级", "disconnect", RELAY_SEQUENCE})
         self.render_relay_sequence()
+        self.render_mcp()
         self.update_button.setEnabled(not self.exit_requested and not self.pc_handoff)
         bond_problem = self.bond_recovery_status()
         self.bond_button.setEnabled(not bond_problem)
@@ -1680,6 +1775,7 @@ class Window(QMainWindow):
                 widget.setValue(value / 1000)
 
     def closeEvent(self, event):
+        self.mcp.shutdown()
         self.cancel_relay_sequence()
         if self.pc_handoff:
             event.ignore()
@@ -1777,6 +1873,23 @@ def main():
             try:
                 import bleak.backends.winrt.client
                 import bleak.backends.winrt.scanner
+                from http.client import HTTPConnection
+                from pc_client.mcp_server import HOST
+
+                assert window.mcp.server is None
+                window.mcp.start(PC_VERSION, port=0)
+                service = window.mcp.server
+                request = HTTPConnection(HOST, service.server.server_port, timeout=3)
+                try:
+                    request.request("POST", "/mcp", '{"jsonrpc":"2.0","id":1,"method":"ping"}', {
+                        "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                        "Authorization": f"Bearer {service.token}",
+                    })
+                    response = request.getresponse()
+                    assert response.status == 200 and b'"result"' in response.read() and not window.mcp.armed()
+                finally:
+                    request.close()
+                    window.mcp.shutdown()
 
                 panel = FloatingPanel()
                 panel.show()

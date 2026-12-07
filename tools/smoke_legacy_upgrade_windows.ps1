@@ -1,3 +1,4 @@
+param([ValidateSet("1.0.3", "1.2.1")][string]$PreviousVersion = "1.0.3")
 $ErrorActionPreference = 'Stop'
 Set-Location (Resolve-Path (Join-Path $PSScriptRoot '..'))
 $successor = (Resolve-Path 'pc_client/build/PowerModule-PC.exe').Path
@@ -7,9 +8,13 @@ $root = Join-Path ([System.IO.Path]::GetTempPath()) ("pm-legacy-ci-" + [Guid]::N
 New-Item -ItemType Directory -Path $root | Out-Null
 
 try {
-    git fetch --depth 1 origin refs/tags/pc-v1.0.3
-    if ($LASTEXITCODE -ne 0 -or (git rev-parse FETCH_HEAD) -ne '5ec70705de5ed629fa9a12b4960e5bdee4582938') {
-        throw 'The exact official v1.0.3 source is unavailable.'
+    $oldCommit = @{
+        '1.0.3' = '5ec70705de5ed629fa9a12b4960e5bdee4582938'
+        '1.2.1' = 'f4d00160e8df08848d47d99ccd893dc22304b7fc'
+    }[$PreviousVersion]
+    git fetch --depth 1 origin "refs/tags/pc-v$PreviousVersion"
+    if ($LASTEXITCODE -ne 0 -or (git rev-parse 'FETCH_HEAD^{commit}') -ne $oldCommit) {
+        throw "The exact official v$PreviousVersion source is unavailable."
     }
     git archive --format zip --output (Join-Path $root 'old.zip') FETCH_HEAD
     if ($LASTEXITCODE -ne 0) { throw 'Could not extract old tagged source.' }
@@ -65,7 +70,9 @@ raise SystemExit(app.main())
     $env:PM_CI_NEXT_EXE = $successor
     $env:PM_CI_NEXT_VERSION = $next
     $newHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $successor).Hash
-    foreach ($previousName in @('PowerModule-PC.exe','PowerModule-PC-v1.0.3.exe')) {
+    $previousNames = @('PowerModule-PC.exe')
+    if ($PreviousVersion -eq '1.0.3') { $previousNames += 'PowerModule-PC-v1.0.3.exe' }
+    foreach ($previousName in $previousNames) {
         $location = Join-Path $root ("install-" + [guid]::NewGuid())
         New-Item -ItemType Directory -Path $location | Out-Null
         $previous = Join-Path $location $previousName

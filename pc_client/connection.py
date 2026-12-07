@@ -422,15 +422,16 @@ class Client:
             raise DeviceError("FIRMWARE_UPDATE")
         return await self.call(operation, args, revision)
 
-    async def run_relay_sequence(self, device, steps, cancelled, profile=None, expected_enabled=None):
+    async def run_relay_sequence(self, device, steps, cancelled, profile=None, expected_enabled=None, *, guard=None):
         steps = validate_steps(steps)
         if any(step.named for step in steps):
             raise ValueError("继电器名称尚未解析为物理通道。")
         link, epoch = self.link, self.relay_epoch
         done, pending = 0, None
+        sent = False
         opens_output = any(step.output is True for step in steps)
 
-        def check():
+        def check(initial=False):
             if cancelled():
                 raise DeviceError("RELAY_STOPPED")
             if (link is None or self.link is not link or not self.ready or self.closing
@@ -446,9 +447,11 @@ class Client:
                                  or type(expected_enabled) is not bool
                                  or self.latest.get("applied", {}).get("enabled") is not expected_enabled):
                 raise DeviceError("RELAY_OUTPUT_CHANGED")
+            if guard is not None and not guard(self, initial or not sent):
+                raise DeviceError("MCP_CONTEXT_CHANGED")
 
         async def set_output(enabled):
-            nonlocal pending, expected_enabled
+            nonlocal pending, expected_enabled, sent
             check()
             args, revision = {}, None
             if enabled:
@@ -458,6 +461,7 @@ class Client:
                     raise DeviceError("RELAY_OUTPUT_CHANGED")
                 args = {"voltage_mV": voltage, "current_mA": current, "enabled": True}
             pending = "output"
+            sent = True
             reply = await self.change("set_output" if enabled else "output_off", args, revision)
             if (reply.get("applied", {}).get("enabled") is not enabled
                     or reply.get("measured", {}).get("fresh") is not True
@@ -468,6 +472,7 @@ class Client:
             pending = None
 
         try:
+            check(initial=True)
             for index, step in enumerate(steps, 1):
                 check()
                 self.worker.relay_progress.emit(index, len(steps), step.wait_ms)
@@ -483,6 +488,7 @@ class Client:
                         continue
                     check()
                     pending = channel
+                    sent = True
                     reply = await self.change("set_relay", {"channel": channel, "enabled": state}, None)
                     if (reply.get("applied", {}).get(f"relay{channel}") is not state
                             or self.link is not link or self.relay_epoch != epoch or not self.ready):
