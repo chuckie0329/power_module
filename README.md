@@ -21,15 +21,15 @@ PowerModule 把这些物理动作变成可保存、可重跑的时序。它也�
 
 ## 让 AI Agent 操作真实台架
 
-**MCP 开发版**可让同一台电脑上的 Codex 读取电源状态、按名称开关继电器、开关主输出，并运行客户端保存的时序。例如，让 Agent 先预览「进入下载模式」，确认 BOOT 和 RESET 实际接到哪一路，再运行时序并检查目标板的串口日志。MCP 默认关闭，硬件控制须在客户端临时授权。[接入说明](pc_client/README.md#让-codex-通过-mcp-操作台架开发版)
+**本机 MCP**可让同一台电脑上的 Codex 读取电源状态、按名称开关继电器、开关主输出，并运行客户端保存的时序。例如，让 Agent 先预览「进入下载模式」，确认 BOOT 和 RESET 实际接到哪一路，再运行时序并检查目标板的串口日志。MCP 默认关闭，硬件控制须在客户端临时授权。[接入说明](pc_client/README.md#让-codex-通过-mcp-操作台架)
 
-这样可以把「修改代码 → 进入下载模式 → 烧录 → 重新上电 → 对照日志与功耗」串成一次实机联调。PowerModule 负责供电、按键时序和测量；构建、烧录和串口采集仍由各自的工具完成。下面的正式下载暂不包含 MCP。
+这样可以把「修改代码 → 进入下载模式 → 烧录 → 重新上电 → 对照日志与功耗」串成一次实机联调。PowerModule 负责供电、按键时序和测量；构建、烧录和串口采集仍由各自的工具完成。
 
 ## 下载
 
 | 文件 | 用途 |
 | --- | --- |
-| [Windows 客户端 v1.2.1 · PowerModule-PC.exe](https://github.com/chuckie0329/power_module/releases/download/pc-v1.2.1/PowerModule-PC.exe) | Windows x64 便携版 |
+| [Windows 客户端 v1.3.0 · PowerModule-PC.exe](https://github.com/chuckie0329/power_module/releases/download/pc-v1.3.0/PowerModule-PC.exe) | Windows x64 便携版 |
 | [ESP32 固件 v1.2.7 · PowerModule-ESP32.bin](https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.7/PowerModule-ESP32.bin) | 通过客户端升级 |
 | [ESP32 固件 v1.2.7 · PowerModule-ESP32.hex](https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.7/PowerModule-ESP32.hex) | 通过 UART0 下载口烧录 |
 
