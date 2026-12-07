@@ -168,15 +168,6 @@ class _Handler(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def do_POST(self):
-        if not self.allowed():
-            return
-        if self.headers.get_content_type() != "application/json":
-            self.reply(415)
-            return
-        accept = {p.split(";", 1)[0].strip().lower() for p in self.headers.get("Accept", "").split(",")}
-        if not ({"application/json", "text/event-stream"} <= accept or "*/*" in accept):
-            self.reply(406)
-            return
         lengths = self.headers.get_all("Content-Length", [])
         if (self.headers.get_all("Transfer-Encoding") or len(lengths) != 1
                 or not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0]) > 8):
@@ -189,6 +180,18 @@ class _Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(size)
         if len(raw) != size:
             self.reply(400)
+            return
+        # Consume a valid bounded HTTP frame before sending a rejection.
+        # Closing with unread request bytes can reset the TCP connection on Windows
+        # instead of delivering the 401/403. Do not parse any unauthenticated body.
+        if not self.allowed():
+            return
+        if self.headers.get_content_type() != "application/json":
+            self.reply(415)
+            return
+        accept = {p.split(";", 1)[0].strip().lower() for p in self.headers.get("Accept", "").split(",")}
+        if not ({"application/json", "text/event-stream"} <= accept or "*/*" in accept):
+            self.reply(406)
             return
         try:
             message = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
