@@ -2,12 +2,12 @@
   "schema": 1,
   "kind": "firmware",
   "stable": {
-    "version": "1.2.6",
+    "version": "1.2.7",
     "target": "PowerModule-ESP32",
-    "url": "https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.6/PowerModule-ESP32.bin",
-    "sha256": "7352b43a36716c575a5d9770cdb749df87146de33ab703f4c968cf83f585e817",
-    "size": 668688,
-    "notes": "增加蓝牙首次和末次通知提交失败的原始错误码及距断开的时间；不改蓝牙参数。客户端 1.0.10 可直接导出，升级前关闭主输出和两路继电器。",
+    "url": "https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.7/PowerModule-ESP32.bin",
+    "sha256": "d43b9bd428c29ae25da8a42584849a0bad7cfaa6fde016a011134e8bdd397a1a",
+    "size": 669248,
+    "notes": "BLE 状态通知在发送资源不足时退避；USB 诊断新增发送失败来源和内存快照。升级前关闭主输出和两路继电器。",
     "protocol": 1
   }
 }

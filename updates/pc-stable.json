@@ -2,11 +2,11 @@
   "schema": 1,
   "kind": "pc",
   "stable": {
-    "version": "1.2.0",
+    "version": "1.2.1",
     "target": "windows-x64",
-    "url": "https://github.com/chuckie0329/power_module/releases/download/pc-v1.2.0/PowerModule-PC.exe",
-    "sha256": "f36075b132b0bddf79a0bb26466dade05bd28766cfcccedf2ad07707a9f1f2ad",
-    "size": 38730959,
-    "notes": "新增继电器命名与接线绑定。新时序按名称执行，换线只改绑定；旧时序继续按原通道执行。无需更新固件。"
+    "url": "https://github.com/chuckie0329/power_module/releases/download/pc-v1.2.1/PowerModule-PC.exe",
+    "sha256": "697448747f9b1bac3d9fd73cc392a157cb8cd3aca8a1989c9cdd09d0ef99498e",
+    "size": 38738419,
+    "notes": "蓝牙掉线后自动尝试重连同一设备并恢复监看，不重放时序。继电器名称可改、可删，配置保存至 EXE 同目录。"
   }
 }
