@@ -1,13 +1,14 @@
 import os
 import time
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QColor, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from pc_client.chart import HistoryPane
 from pc_client.history import Point, PowerHistory
@@ -40,6 +41,33 @@ class ChartTests(unittest.TestCase):
         bounds = self.pane.chart.plot_rect()
         return QPoint(round(bounds.left() + second / 60 * bounds.width()),
                       round(bounds.bottom() - height * bounds.height()))
+
+    def test_clear_resets_both_views_and_capture_continues(self):
+        self.pane.freeze()
+        self.pane.select_range(self.origin + 5, self.origin + 10)
+        self.pane.open_window()
+        dialog = self.pane.dialog
+        other = dialog.findChild(HistoryPane)
+        self.addCleanup(dialog.close)
+        self.assertIsNotNone(other.snapshot)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            other.clear_button.click()
+        self.assertTrue(self.history.points)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            other.clear_button.click()
+        self.assertFalse(self.history.points)
+        for pane in (self.pane, other):
+            self.assertIsNone(pane.snapshot)
+            self.assertIsNone(pane.selection)
+            self.assertIsNone(pane.zoom_window)
+            self.assertFalse(pane.save_button.isEnabled())
+            self.assertFalse(pane.clear_button.isEnabled())
+        self.history.record({"applied": {"enabled": True}, "uptime_ms": 1000,
+                             "measured": {"fresh": True, "sampled_ms": 1000, "power_mW": 1000}},
+                            time.monotonic())
+        self.pane.refresh()
+        self.assertEqual(len(self.history.points), 1)
+        self.assertTrue(self.pane.clear_button.isEnabled())
 
     def test_load_step_does_not_fill_between_curve_and_chord(self):
         chart = self.pane.chart

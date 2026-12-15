@@ -1,4 +1,5 @@
 from html import escape
+import json
 import re
 import sys
 from threading import Event
@@ -354,7 +355,6 @@ class Window(QMainWindow):
         self.mcp_button.setAccessibleName("本机 MCP 服务")
         self.mcp_menu = QMenu(self)
         self.mcp_toggle = self.mcp_menu.addAction("启动本机 MCP", self.toggle_mcp)
-        self.mcp_copy_token = self.mcp_menu.addAction("复制会话令牌", self.copy_mcp_token)
         self.mcp_copy_config = self.mcp_menu.addAction("复制 Codex 配置", self.copy_mcp_config)
         self.mcp_control = self.mcp_menu.addAction("临时允许硬件控制", self.toggle_mcp_control)
         self.mcp_button.setMenu(self.mcp_menu)
@@ -369,25 +369,24 @@ class Window(QMainWindow):
             try:
                 self.mcp.start(PC_VERSION)
             except OSError:
-                self.announce("无法启动 MCP，请确认本机 8765 端口未被其他程序占用。", True)
+                self.announce("无法启动本机 MCP。请确认没有另一实例正在提供 MCP 服务。", True)
                 return
-            self.announce(f"本机 MCP 已启动：{self.mcp.server.url}（只读）")
+            self.announce("本机 MCP 已启动（只读，无需令牌）。")
         else:
             self.mcp.shutdown()
             self.announce("MCP 已关闭；不会自动关闭主输出或释放继电器。")
         self.render()
 
-    def copy_mcp_token(self):
-        if self.mcp.server is not None:
-            QApplication.clipboard().setText(self.mcp.server.token)
-            self.announce("会话令牌已复制；请勿发到聊天或写进项目。")
-
     def copy_mcp_config(self):
-        if self.mcp.server is not None:
-            QApplication.clipboard().setText(
-                f'[mcp_servers.powermodule]\nurl = "{self.mcp.server.url}"\n'
-                'bearer_token_env_var = "POWERMODULE_MCP_TOKEN"\n')
-            self.announce("Codex 配置已复制。")
+        if getattr(sys, "frozen", False):
+            command, args = sys.executable, ["--mcp-stdio"]
+        else:
+            command, args = sys.executable, ["-m", "pc_client", "--mcp-stdio"]
+        QApplication.clipboard().setText(
+            '[mcp_servers.powermodule]\n'
+            f'command = {json.dumps(command, ensure_ascii=False)}\n'
+            f'args = {json.dumps(args, ensure_ascii=False)}\n')
+        self.announce("Codex 配置已复制；替换原有 powermodule 配置后重启 Codex。")
 
     def toggle_mcp_control(self):
         if self.mcp.arm_key is not None:
@@ -399,7 +398,7 @@ class Window(QMainWindow):
             original = self.mcp.ready_key()
             service = self.mcp.generation
             yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
-            explanation = (f"允许持有本次 MCP 令牌的本机程序控制设备 {original[3]}，"
+            explanation = (f"允许当前 Windows 用户下连接本机 MCP 的程序控制设备 {original[3]}，"
                            f"最长 {ARM_SECONDS // 60} 分钟。\n\n"
                            "它们可以按名称开关继电器、开关主输出或运行本地时序。"
                            "请先核对接线、输出设定和保护阈值。"
@@ -425,8 +424,6 @@ class Window(QMainWindow):
         live, armed = self.mcp.server is not None, self.mcp.armed()
         self.mcp_button.setText("MCP 控制" if armed else "MCP 只读" if live else "MCP")
         self.mcp_toggle.setText("停止本机 MCP" if live else "启动本机 MCP")
-        self.mcp_copy_token.setEnabled(live)
-        self.mcp_copy_config.setEnabled(live)
         self.mcp_control.setText("立即撤销硬件控制" if armed else "临时允许硬件控制")
         self.mcp_control.setEnabled(live and (armed or (bool(self.info) and not self.ble_recovering
                                                        and not self.relay_sequence_blocker())))
@@ -1873,22 +1870,26 @@ def main():
             try:
                 import bleak.backends.winrt.client
                 import bleak.backends.winrt.scanner
-                from http.client import HTTPConnection
-                from pc_client.mcp_server import HOST
+                import subprocess
 
                 assert window.mcp.server is None
-                window.mcp.start(PC_VERSION, port=0)
-                service = window.mcp.server
-                request = HTTPConnection(HOST, service.server.server_port, timeout=3)
+                window.mcp.start(PC_VERSION)
                 try:
-                    request.request("POST", "/mcp", '{"jsonrpc":"2.0","id":1,"method":"ping"}', {
-                        "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                        "Authorization": f"Bearer {service.token}",
-                    })
-                    response = request.getresponse()
-                    assert response.status == 200 and b'"result"' in response.read() and not window.mcp.armed()
+                    methods = ["initialize", "notifications/initialized", "tools/list", "ping"]
+                    messages = [{"jsonrpc": "2.0", "method": m} for m in methods]
+                    for i in (0, 2, 3):
+                        messages[i]["id"] = i
+                    process = subprocess.run([sys.executable, "--mcp-stdio"],
+                        input=b"".join(json.dumps(m).encode("ascii") + b"\n" for m in messages),
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=True)
+                    init, listed, pong = [json.loads(line) for line in process.stdout.splitlines()]
+                    assert init["result"]["serverInfo"]["version"] == PC_VERSION
+                    assert len(listed["result"]["tools"]) == 8 and pong["result"] == {}
+                    assert not window.mcp.armed() and window.history_pane.clear_button.isVisible()
+                except Exception as error:
+                    Path(sys.argv[2]).write_text(f"MCP STDIO: {error!r}", encoding="utf-8")
+                    raise
                 finally:
-                    request.close()
                     window.mcp.shutdown()
 
                 panel = FloatingPanel()

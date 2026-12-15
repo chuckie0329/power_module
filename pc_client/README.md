@@ -28,25 +28,18 @@
 
 ## 让 Codex 通过 MCP 操作台架
 
-Windows 客户端的「MCP」菜单把当前连接的电源提供给**同一台电脑**上的 Codex CLI 或其他支持 Streamable HTTP 的智能体。无须刷 ESP32 固件；不要把端口转发到局域网或公网。
+从 v1.4.0 起，MCP 仅通过同一 Windows 用户的本机管道连接。无需令牌，不开放 HTTP 端口，也不需要更新 ESP32 固件。
 
-1. 打开客户端，连接设备，然后点 **MCP → 启动本机 MCP**。接口为 `http://127.0.0.1:8765/mcp`；服务默认关闭，启动后为只读。
-2. 选 **复制 Codex 配置**，将下面的配置粘贴到 `%USERPROFILE%\.codex\config.toml`。如果已有同名配置段，只保留一份。
+1. 打开 PowerModule，点 **MCP → 启动本机 MCP**。MCP 默认关闭，启动后为只读。
+2. 点 **复制 Codex 配置**，将复制的配置粘贴到 `%USERPROFILE%\.codex\config.toml`。如果从 v1.3.0 更新，请替换整个旧的 `[mcp_servers.powermodule]` 配置段，不要保留其中的 `url` 和 `bearer_token_env_var`。配置示例：
 
    ```toml
    [mcp_servers.powermodule]
-   url = "http://127.0.0.1:8765/mcp"
-   bearer_token_env_var = "POWERMODULE_MCP_TOKEN"
+   command = 'C:\PowerModule\PowerModule-PC.exe'
+   args = ["--mcp-stdio"]
    ```
 
-3. 在 MCP 菜单点 **复制会话令牌**，在同一台电脑的 PowerShell 运行：
-
-   ```powershell
-   $env:POWERMODULE_MCP_TOKEN = (Get-Clipboard -Raw).Trim()
-   codex
-   ```
-
-   在 Codex 中先运行 `/mcp`，再试一句「读取 PowerModule 的输出电压、电流和继电器绑定，不要操作设备」。该令牌不会写入程序配置；停止再启动 MCP 后需重新复制，并从更新了环境变量的终端启动新的 Codex 会话。不要把令牌粘贴到对话、共享文件或项目代码中。[Codex MCP 配置说明](https://developers.openai.com/codex/mcp)
+3. 在同一 Windows 用户下重启 Codex 后运行 `/mcp`，先试「读取 PowerModule 的输出电压、电流和继电器绑定，不要操作设备」。以后正常打开 PowerModule 并启动 MCP 即可，无需再次配置。如果移动了 EXE，请更新配置中的路径。[Codex MCP 配置说明](https://developers.openai.com/codex/mcp)
 
 ### 运行已保存的台架时序
 
@@ -104,7 +97,7 @@ PC 客户端默认采样频率为 **20 Hz**，连接后自动设置。链路支�
 
 关闭主输出后，实时曲线保留到最后一次有效读数。确认主输出再次开启时，实时曲线开始新一轮；已框选的画面保留到点击 **恢复实时**。每轮输出记录最多保留最近两小时，长时间范围的曲线按屏幕像素保留峰谷绘制，统计不受绘图降采样影响。
 
-点击 **保存数据** 可导出当前保留的全部原始样本为 CSV，包含本地时间、电压、电流、功率和曲线段。关闭输出后仍可保存。
+点击 **保存数据** 可导出当前保留的全部原始样本为 CSV，包含本地时间、电压、电流、功率和曲线段。关闭输出后仍可保存。点击 **清除曲线** 并确认，会清空当前曲线、框选和统计。已保存的 CSV 和设备输出不变；输出开启时会继续采集后续数据。
 
 对于 `MODEL=4008`、`VERSION=100`，客户端将 `IOUT` 和 `POWER` 按 1 mA 和 10 mW 每计数换算。实时仪表、曲线和平均功率均使用同一套换算。
 

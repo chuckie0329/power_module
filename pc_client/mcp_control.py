@@ -7,7 +7,8 @@ import time
 
 from PySide6.QtCore import QObject, Signal, Slot
 
-from pc_client.mcp_server import LocalMcp, ToolError
+from pc_client.mcp_local import LocalMcp
+from pc_client.mcp_server import ToolError
 from pc_client.relay_sequence import RelayStep, output_profile, resolve_steps
 
 ARM_SECONDS = 600
@@ -64,7 +65,7 @@ class McpControl(QObject):
         self.active = None
         self.request.connect(self._dispatch)
 
-    def start(self, version, *, port=None):
+    def start(self, version, *, name=None):
         if self.server is not None:
             return
         generation = object()
@@ -79,7 +80,7 @@ class McpControl(QObject):
                     raise ToolError("Desktop did not accept the request; nothing started.") from error
                 raise ToolError("Desktop response timed out; for execute, check get_run using the same preview_id.") from error
 
-        self.server = LocalMcp(version, invoke, **({} if port is None else {"port": port}))
+        self.server = LocalMcp(version, invoke, name=name)
         self.generation = generation
 
     def shutdown(self):

@@ -1,4 +1,4 @@
-param([ValidateSet("1.0.3", "1.2.1")][string]$PreviousVersion = "1.0.3")
+param([ValidateSet("1.0.3", "1.2.1", "1.3.0")][string]$PreviousVersion = "1.0.3")
 $ErrorActionPreference = 'Stop'
 Set-Location (Resolve-Path (Join-Path $PSScriptRoot '..'))
 $successor = (Resolve-Path 'pc_client/build/PowerModule-PC.exe').Path
@@ -11,6 +11,7 @@ try {
     $oldCommit = @{
         '1.0.3' = '5ec70705de5ed629fa9a12b4960e5bdee4582938'
         '1.2.1' = 'f4d00160e8df08848d47d99ccd893dc22304b7fc'
+        '1.3.0' = '5015cf47572ec903f43bf5ab0bf0bbb8b0f3e29f'
     }[$PreviousVersion]
     git fetch --depth 1 origin "refs/tags/pc-v$PreviousVersion"
     if ($LASTEXITCODE -ne 0 -or (git rev-parse 'FETCH_HEAD^{commit}') -ne $oldCommit) {

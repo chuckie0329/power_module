@@ -256,6 +256,8 @@ class OutputChart(QWidget):
 
 
 class HistoryPane(QWidget):
+    history_cleared = Signal()
+
     def __init__(self, history, standalone=False, parent=None, sampling=None):
         super().__init__(parent)
         self.history = history
@@ -279,6 +281,10 @@ class HistoryPane(QWidget):
         self.save_button = QPushButton("保存数据")
         self.save_button.clicked.connect(self.save_data)
         controls.addWidget(self.save_button)
+        self.clear_button = QPushButton("清除曲线")
+        self.clear_button.setToolTip("清空当前曲线和统计，不影响输出或已导出的文件")
+        self.clear_button.clicked.connect(self.clear_data)
+        controls.addWidget(self.clear_button)
         if not standalone:
             expand = QPushButton("独立窗口")
             expand.clicked.connect(self.open_window)
@@ -396,9 +402,20 @@ class HistoryPane(QWidget):
         self.resume_button.setEnabled(False)
         self.refresh()
 
+    def clear_data(self):
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+        if QMessageBox.question(self, "清除输出曲线",
+                                "清空当前记录和统计？不会影响电源输出或已导出的 CSV。",
+                                yes | no, no) != yes:
+            return
+        self.history.clear()
+        self.resume()
+        self.history_cleared.emit()
+
     def refresh(self):
         latest = self.history.points[-1] if self.history.points else None
         self.save_button.setEnabled(latest is not None)
+        self.clear_button.setEnabled(latest is not None)
         if self.snapshot is None:
             observed = self.history.window_end(time.monotonic())
             duration = self.minutes.value() * 60
@@ -489,6 +506,8 @@ class HistoryPane(QWidget):
         layout = QVBoxLayout(self.dialog)
         layout.setContentsMargins(20, 18, 20, 18)
         pane = HistoryPane(self.history, standalone=True)
+        pane.history_cleared.connect(self.resume)
+        self.history_cleared.connect(pane.resume)
         pane.minutes.setValue(self.minutes.value())
         pane.view.setCurrentIndex(self.view.currentIndex())
         if self.snapshot is not None:

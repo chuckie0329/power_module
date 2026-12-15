@@ -1,6 +1,8 @@
 import asyncio
-import http.client
+from io import BytesIO
 import json
+import sys
+import uuid
 import tempfile
 import time
 import unittest
@@ -12,7 +14,8 @@ from PySide6.QtWidgets import QApplication
 
 from pc_client.app import Window
 from pc_client.connection import Client, DeviceError
-from pc_client.mcp_server import LocalMcp, ToolError, dispatch
+from pc_client.mcp_local import LocalMcp, encode, exchange, pipe_name, reply_to, stdio_loop
+from pc_client.mcp_server import ToolError, dispatch
 from pc_client.relay_sequence import RelayNames, RelayStep, SequenceStore
 
 
@@ -23,76 +26,86 @@ def sample():
             "protection": {"ovp_mV": 5500, "ocp_mA": 150, "opp_mW": 800}}
 
 
-def request(server, method, params=None, *, http_method="POST", auth=True, headers=None, notify=False):
-    client = http.client.HTTPConnection("127.0.0.1", server.server.server_port, timeout=5)
-    head = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
-    if auth:
-        head["Authorization"] = "Bearer " + server.token
-    head.update(headers or {})
-    message = {"jsonrpc": "2.0", "method": method, "params": params or {}}
-    if not notify:
-        message["id"] = 1
-    try:
-        client.request(http_method, "/mcp", json.dumps(message) if http_method == "POST" else None, head)
-        response = client.getresponse()
-        raw = response.read()
-        return response.status, json.loads(raw) if raw else None
-    finally:
-        client.close()
+def message(method, params=None, *, request_id=1):
+    call = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+    if request_id is not None:
+        call["id"] = request_id
+    return call
 
 
 class TransportTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
-        self.server = LocalMcp("test", lambda name, args: self.calls.append((name, args)) or {"ok": True}, port=0)
-        self.addCleanup(self.server.close)
 
-    def test_stateless_mcp_and_no_side_effect_from_notifications(self):
-        code, reply = request(self.server, "initialize", {"protocolVersion": "2025-11-25"})
-        self.assertEqual((code, reply["result"]["protocolVersion"]), (200, "2025-11-25"))
-        self.assertEqual(request(self.server, "notifications/initialized", notify=True), (202, None))
-        self.assertEqual(request(self.server, "", http_method="GET"), (405, None))
-        _, reply = request(self.server, "tools/list", headers={"MCP-Protocol-Version": "2025-11-25"})
-        self.assertEqual(len(reply["result"]["tools"]), 8)
-        args = {"name": "get_status", "arguments": {}}
-        self.assertEqual(request(self.server, "tools/call", args, notify=True), (202, None))
-        _, reply = request(self.server, "tools/call", args)
-        self.assertEqual(reply["result"]["structuredContent"], {"ok": True})
+    def invoke(self, name, args):
+        self.calls.append((name, args))
+        return {"ok": True}
+
+    def request(self, method, params=None, **kwargs):
+        return reply_to(encode(message(method, params, **kwargs)), "test", self.invoke)
+
+    def test_stdio_discovery_and_notifications_have_no_side_effect(self):
+        args = {"name": "get_status"}
+        calls = [message("initialize", {"protocolVersion": "2025-11-25"}),
+                 message("notifications/initialized", request_id=None),
+                 message("tools/list"), message("tools/call", args, request_id=None),
+                 message("tools/call", args)]
+        output = BytesIO()
+        self.assertEqual(stdio_loop(BytesIO(b"".join(encode(m) + b"\n" for m in calls)), output,
+                         lambda raw: encode(reply_to(raw, "test", self.invoke))), 0)
+        init, listed, status = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
+        self.assertEqual(len(listed["result"]["tools"]), 8)
+        self.assertEqual(status["result"]["structuredContent"], {"ok": True})
         self.assertEqual(self.calls, [("get_status", {})])
-
-    def test_blocks_bad_auth_host_origin_and_protocol_version_before_call(self):
-        args = {"name": "execute", "arguments": {"preview_id": "a" * 24}}
-        for options, expected in [
-            ({"auth": False}, 401),
-            ({"headers": {"Authorization": "Bearer wrong"}}, 401),
-            ({"headers": {"Host": "foreign.invalid"}}, 403),
-            ({"headers": {"Origin": "https://foreign.invalid"}}, 403),
-            ({"headers": {"Origin": "null"}}, 403),
-            ({"headers": {"MCP-Protocol-Version": "1900-01-01"}}, 400),
-            ({"headers": {"Content-Type": "text/plain"}}, 415),
-        ]:
-            with self.subTest(expected=expected):
-                self.assertEqual(request(self.server, "tools/call", args, **options), (expected, None))
-        self.assertFalse(self.calls)
 
     def test_no_coercion_or_generic_command(self):
         for args in [{"name": "preview_output", "arguments": {"enabled": 1}},
                      {"name": "preview_relay", "arguments": {"channel": 1, "enabled": True}},
                      {"name": "call", "arguments": {"op": "set_output"}}]:
-            _, result = request(self.server, "tools/call", args)
-            self.assertEqual(result["error"]["code"], -32602)
+            self.assertEqual(self.request("tools/call", args)["error"]["code"], -32602)
         self.assertFalse(self.calls)
 
     def test_dup_json_and_boolean_ids_are_rejected(self):
-        client = http.client.HTTPConnection("127.0.0.1", self.server.server.server_port, timeout=5)
-        self.addCleanup(client.close)
-        client.request("POST", "/mcp", '{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"ping"}', {
-            "Accept": "application/json, text/event-stream", "Content-Type": "application/json",
-            "Authorization": "Bearer " + self.server.token,
-        })
-        self.assertEqual(client.getresponse().status, 400)
-        self.assertEqual(dispatch({"jsonrpc": "2.0", "method": "ping", "id": True}, "test", None)["error"]["code"],
+        raw = b'{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"ping"}'
+        self.assertEqual(reply_to(raw, "test", None)["error"]["code"], -32700)
+        self.assertEqual(dispatch(message("ping", request_id=True), "test", None)["error"]["code"],
                          -32600)
+
+    def test_offline_command_is_not_replayed_and_stdin_size_is_bounded(self):
+        submitted = []
+        def fail(raw):
+            submitted.append(raw)
+            raise TimeoutError()
+        request = encode(message("tools/call", {"name": "execute", "arguments": {"preview_id": "a"*24}}))
+        output = BytesIO()
+        self.assertEqual(stdio_loop(BytesIO(request + b"\n"), output, fail), 0)
+        self.assertEqual(submitted, [request])
+        self.assertIn(b"do not replay", output.getvalue())
+        self.assertEqual(stdio_loop(BytesIO(b"x" * 9000 + b"\n"), output, fail), 1)
+        self.assertEqual(submitted, [request])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows named pipe")
+    def test_pipe_exchange_no_tcp_and_single_owner_instance(self):
+        from unittest.mock import patch
+        from win32security import DACL_SECURITY_INFORMATION, GetSecurityInfo, SE_KERNEL_OBJECT
+        name = pipe_name() + "-test-" + uuid.uuid4().hex
+        with patch("socket.socket", side_effect=AssertionError("MCP must not open a TCP listener")):
+            server = LocalMcp("test", self.invoke, name=name)
+            try:
+                with self.assertRaises(OSError):
+                    LocalMcp("test", self.invoke, name=name)
+                dacl = GetSecurityInfo(server.handle, SE_KERNEL_OBJECT,
+                                       DACL_SECURITY_INFORMATION).GetSecurityDescriptorDacl()
+                self.assertEqual(dacl.GetAceCount(), 1)
+                self.assertEqual(json.loads(exchange(encode(message("ping")), name=name))["result"], {})
+                self.assertEqual(json.loads(exchange(encode(message("tools/call", {"name": "get_status"})),
+                                                     name=name))["result"]["structuredContent"], {"ok": True})
+                self.assertEqual(self.calls, [("get_status", {})])
+            finally:
+                server.close()
+                server.thread.join(2)
+        self.assertFalse(server.thread.is_alive())
 
 
 class WindowMcpTests(unittest.TestCase):
@@ -114,7 +127,11 @@ class WindowMcpTests(unittest.TestCase):
         w.last_receipt = client.state_received = time.monotonic()
         client.link = object()
         client.ready = True
-        w.mcp.start("test", port=0)
+        if sys.platform == "win32":
+            w.mcp.start("test", name=pipe_name() + "-test-" + uuid.uuid4().hex)
+        else:
+            # Exercise platform-independent GUI authorization without a Windows transport.
+            w.mcp.server = SimpleNamespace(close=lambda: None)
         self.addCleanup(w.mcp.shutdown)
 
         def restore_fake_link():
@@ -139,17 +156,19 @@ class WindowMcpTests(unittest.TestCase):
     def preview(self):
         return self.call("preview_relay", name="RESET", enabled=True)["preview_id"]
 
-    def test_http_request_runs_on_ui_and_reads_live_status(self):
+    @unittest.skipUnless(sys.platform == "win32", "Windows named pipe")
+    def test_pipe_request_runs_on_ui_and_reads_live_status(self):
         result = []
-        thread = Thread(target=lambda: result.append(request(
-            self.w.mcp.server, "tools/call", {"name": "get_status"})), daemon=True)
-        thread.start()
-        deadline = time.monotonic() + 4
+        def read():
+            raw = encode(message("tools/call", {"name": "get_status"}))
+            result.append(json.loads(exchange(raw, name=self.w.mcp.server.name)))
+        Thread(target=read, daemon=True).start()
+        deadline = time.monotonic() + 5
         while not result and time.monotonic() < deadline:
             self.app.processEvents()
             time.sleep(0.002)
-        self.assertEqual(result[0][0], 200)
-        status = result[0][1]["result"]["structuredContent"]
+        self.assertTrue(result)
+        status = result[0]["result"]["structuredContent"]
         self.assertTrue(status["fresh"])
         self.assertFalse(status["control_enabled"])
         self.assertEqual(status["relay_bindings"]["K1"], "RESET")
