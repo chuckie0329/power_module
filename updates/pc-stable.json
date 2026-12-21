@@ -2,11 +2,11 @@
   "schema": 1,
   "kind": "pc",
   "stable": {
-    "version": "1.4.1",
+    "version": "1.4.2",
     "target": "windows-x64",
-    "url": "https://github.com/chuckie0329/power_module/releases/download/pc-v1.4.1/PowerModule-PC.exe",
-    "sha256": "e7465bad1fd05294b1fb16df950111a962f3bd26bb87626325d2f983481ab49b",
-    "size": 39072971,
-    "notes": "改进 BLE 重连，握手超时后重新订阅并重试只读请求，显示失败阶段。搭配 ESP32 v1.2.8 可通过机壳 USB 数据口导出握手诊断。不会重放控制命令。"
+    "url": "https://github.com/chuckie0329/power_module/releases/download/pc-v1.4.2/PowerModule-PC.exe",
+    "sha256": "38bf56546c7ed66cc1b7d8c5b2f3b4e2f3f1d91d16ef3b70ce9f8d617bc71755",
+    "size": 39074942,
+    "notes": "修复升级后 BLE 已连接但窗口长时间无法操作的问题。升级确认后即可操作，旧文件在后台清理。手动断开再连接时会按原地址重新扫描。无需升级固件。"
   }
 }
