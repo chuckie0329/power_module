@@ -82,6 +82,10 @@ PC 自动切换需要 Windows 正式 EXE 及可写的客户端目录；源码模
 
 从 v1.4.2 起，固定路径版重连原设备后会显示「升级确认中」。升级确认成功后即可操作，旧文件在后台清理。若显示「等待数据」，请等设备返回最新状态再调整输出。升级后手动断开 BLE 再点「连接」，客户端会按原地址重新扫描设备。
 
+从 v1.4.3 起，客户端按发起升级的版本隔离临时目录。升级完成后会自动清理旧文件。若 Windows 暂时占用文件，客户端会在下次启动及升级前重试，核对文件身份、产品版本和校验值后再删除旧程序。无法确认来源的备份和回退文件会保留，不占用下一版的升级目录。
+
+如果 v1.4.1 或 v1.4.2 已提示「检测到未完成的客户端升级」，旧版会在下载前停下。请退出旧客户端，确认升级助手已退出，再将客户端目录中的 `.PowerModule-update` 改名为 `PowerModule-update-backup` 后重试，保留其中的 `previous.exe`。也可下载新版 `PowerModule-PC.exe` 放在新目录运行。如有保存的时序，可将原目录的 `sequences` 文件夹复制过去。
+
 [firmware-bin]: https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.8/PowerModule-ESP32.bin
 [firmware-hex]: https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.8/PowerModule-ESP32.hex
 

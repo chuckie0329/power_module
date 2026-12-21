@@ -1846,7 +1846,8 @@ def start_pc_handoff(window, handoff, app):
             window.setEnabled(True)
             window.render()
         if state == "cleanup-failed":
-            warning = "部分升级文件未能清理，已保留在原目录。"
+            warning = ("部分升级文件未能清理，已保留在原目录。" if handoff.legacy or handoff.recovery
+                       else "部分升级文件暂时保留，下次启动时会重试清理，不影响下次升级。")
             window.announce((window.message.text() if was_cleaning else "客户端已启动。") + warning, True)
         elif was_cleaning:
             # Never replace a newer device message when cleanup finishes.

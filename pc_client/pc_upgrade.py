@@ -3,10 +3,11 @@
 import ctypes
 from ctypes import wintypes as w
 from dataclasses import dataclass
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import shutil
 import sys
@@ -240,10 +241,7 @@ ROLLBACK = "--power-module-update-rollback"
 
 def _same_digest(path, digest):
     with path.open("rb") as source:
-        h = sha256()
-        for data in iter(lambda: source.read(1024 * 1024), b""):
-            h.update(data)
-    return h.hexdigest() == digest
+        return file_digest(source, "sha256").hexdigest() == digest
 
 
 def _verify_binary(path, digest, version):
@@ -255,20 +253,35 @@ def _verify_binary(path, digest, version):
 
 def _plain_directory(path):
     return (path == path.resolve(strict=True) and path.is_dir()
-            and not path.lstat().st_file_attributes & REPARSE)
+            and not getattr(path.lstat(), "st_file_attributes", 0) & REPARSE)
+
+
+def _outgoing(directory, version):
+    # A locked file from a successful installation must not reserve the
+    # directory for the next upgrade. Concurrent launches of the same
+    # installed version still contend on a single atomic mkdir.
+    version_key(version)
+    return directory / f"{TX_DIR}-{version}"
 
 
 def _valid_tx(folder, directory):
-    if folder != directory / TX_DIR or not _plain_directory(folder):
+    if (folder.parent != directory or not _plain_directory(folder)
+            or (folder.name != TX_DIR and not folder.name.startswith(TX_DIR + "-"))):
         raise ValueError("升级事务位置无法确认。")
+    if folder.name != TX_DIR:
+        version_key(folder.name[len(TX_DIR) + 1:])
     request = folder / "request.json"
     _path_identity(request)
     with request.open(encoding="utf-8") as source:
         payload = json.loads(source.read(8193))
-    if set(payload) != {"pid", "identity", "version", "old_version", "digest", "resume"}:
+    if not isinstance(payload, dict) or set(payload) != {
+            "pid", "identity", "version", "old_version", "digest", "resume"}:
         raise ValueError("升级事务数据无效。")
     version_key(payload["version"])
     version_key(payload["old_version"])
+    # Up through 1.4.2 the initiating client always used the fixed path.
+    if folder not in (directory / TX_DIR, _outgoing(directory, payload["old_version"])):
+        raise ValueError("升级事务位置无法确认。")
     _resume(payload["resume"])
     return payload
 
@@ -278,11 +291,11 @@ def _spawn(path, flag, folder):
     return subprocess.Popen([str(path), flag, str(folder)], cwd=folder.parent, env=env)
 
 
-def _clear_tx(folder, worker=True):
+def _clear_tx(folder, worker=True, committed=False):
     # No recursive deletion. Never remove previous.exe here: an unsuccessful
     # rollback can leave it as the only intact executable.
     files = ["request.json", "candidate.exe", "worker.json", "helper-ready", "commit",
-             "ready", "rejected", "abort", "success", "recovered", "recovery-attached"]
+             "ready", "rejected", "abort", "recovered", "recovery-attached"]
     if worker:
         files.append("helper.exe")
     for name in files:
@@ -291,17 +304,155 @@ def _clear_tx(folder, worker=True):
         except OSError:
             pass
     try:
+        if not committed or all(entry.name == "success" for entry in folder.iterdir()):
+            (folder / "success").unlink(missing_ok=True)
         folder.rmdir()
     except OSError:
-        pass
+        return False
+    return True
+
+
+_METADATA = ("request.json", "worker.json", "helper-ready", "commit", "ready")
+
+
+def _record_success(folder, payload, old_digest, helper_id, child_pid):
+    """Commit atomically. Never copy the device resume information into the receipt."""
+    temporary = None
+    try:
+        files = {name: _path_identity(folder / name) for name in _METADATA}
+        files["previous.exe"] = payload["identity"]
+        files["helper.exe"] = helper_id
+        record = dict(files=files, old=payload["old_version"], new=payload["version"],
+                      previous=old_digest, helper=payload["digest"], worker=os.getpid(), gui=child_pid)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=folder,
+                                         prefix="success-", delete=False) as target:
+            temporary = Path(target.name)
+            json.dump(record, target)
+        # Windows rename does not overwrite an existing success marker.
+        temporary.rename(folder / "success")
+    except (ValueError, OSError):
+        # An optional cleanup receipt must not invalidate a working upgrade.
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+        _mark(folder, "success")
+
+
+def _running(pid):
+    if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+        return True
+    try:
+        handle = _process(pid)
+    except OSError as error:
+        # OpenProcess returns ERROR_INVALID_PARAMETER for an expired PID.
+        return getattr(error, "winerror", None) != 87
+    try:
+        return not _exited(handle)
+    finally:
+        _close(handle)
+
+
+def _retry_completed(folder):
+    """Reap only the recorded files of a finished, inactive installation."""
+    marker = folder / "success"
+    marker_id = _path_identity(marker)
+    with marker.open(encoding="ascii") as source:
+        content = source.read(4097)
+    if len(content) > 4096:
+        return
+    record = json.loads(content)
+    if not isinstance(record, dict):
+        return
+    old, new = record["old"], record["new"]
+    if (not version_key(old) < version_key(new) <= version_key(PC_VERSION)
+            or folder not in (folder.parent / TX_DIR, _outgoing(folder.parent, old))
+            or _running(record["worker"]) or _running(record["gui"])):
+        return
+    binaries = {"previous.exe": (old, record["previous"]), "helper.exe": (new, record["helper"])}
+    files = record["files"]
+    if not isinstance(files, dict) or set(files) != set(_METADATA) | set(binaries):
+        return
+    verified = []
+    for name in (*_METADATA, *binaries):
+        path = folder / name
+        if not path.exists():
+            continue
+        identity = tuple(files[name])
+        if _path_identity(path) != identity:
+            return
+        if name in binaries:
+            version, digest = binaries[name]
+            _verify_binary(path, digest, version)
+        verified.append((path, identity))
+    # A changed backup invalidates this cleanup. Recheck the marker and the
+    # directory, then revalidate each identity on the actual delete handle.
+    if not _plain_directory(folder) or _path_identity(marker) != marker_id:
+        return
+    for path, identity in verified:
+        _remove_exact(path, identity)
+    if all(item == marker for item in folder.iterdir()):
+        _remove_exact(marker, marker_id)
+        folder.rmdir()
+
+
+def _clean_downloads(installed, digest=None):
+    """An interrupted download cleanup may leave a copy of this exact version."""
+    try:
+        staging = list(installed.parent.glob(".PowerModule-download-*"))
+    except OSError:
+        return
+    for folder in staging:
+        try:
+            if (not re.fullmatch(r"\.PowerModule-download-[a-z0-9_]{8}", folder.name)
+                    or not _plain_directory(folder)):
+                continue
+            asset = folder / f"PowerModule-PC-v{PC_VERSION}.exe"
+            if asset.is_file():
+                identity = _path_identity(asset)
+                if digest is None:
+                    with installed.open("rb") as source:
+                        digest = file_digest(source, "sha256").hexdigest()
+                if _same_digest(asset, digest):
+                    _remove_exact(asset, identity)
+                    folder.rmdir()
+        except (OSError, ValueError, RuntimeError):
+            continue
+
+
+def clean_completed_updates(old):
+    """Best effort on startup and before a later upgrade. Never traverse a link."""
+    if old.name != CANONICAL:
+        return
+    _clean_downloads(old)
+    try:
+        folders = list(old.parent.glob(TX_DIR + "-*"))
+    except OSError:
+        return
+    for folder in [old.parent / TX_DIR, *folders]:
+        try:
+            if folder.name != TX_DIR and version_key(folder.name[len(TX_DIR) + 1:]) >= version_key(PC_VERSION):
+                continue  # Never touch the directory reserved by this running version.
+            if not _plain_directory(folder):
+                continue
+            if not any(folder.iterdir()):
+                folder.rmdir()
+            elif (folder / "success").is_file() and not any(
+                    (folder / flag).exists() for flag in ("abort", "recovered", "rejected", "candidate.exe")):
+                _retry_completed(folder)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            # Keep unverified backups, replaced files and incomplete rollbacks.
+            continue
 
 
 def verify_predecessor(expected_version):
     old = _exe()
     if (old.name != CANONICAL or not _predecessor(old, PC_VERSION, expected_version)):
         raise ValueError("请先手动安装并以 PowerModule-PC.exe 打开客户端。")
-    if (old.parent / TX_DIR).exists():
-        raise ValueError("检测到未完成的客户端升级，请先检查旧版备份。")
+    clean_completed_updates(old)
+    if _outgoing(old.parent, PC_VERSION).exists():
+        raise ValueError("本版本的升级正在进行或尚未完成，请稍后重试。")
 
 
 def launch(new_path, expected_sha256, expected_version, resume=None):
@@ -316,7 +467,7 @@ def launch(new_path, expected_sha256, expected_version, resume=None):
             or new.name != f"PowerModule-PC-v{expected_version}.exe"):
         raise ValueError("新版客户端不在预期的下载目录。")
     lock = _file(new, 0x80000000, 1)
-    folder = old.parent / TX_DIR
+    folder = _outgoing(old.parent, PC_VERSION)
     session = None
     created = False
     try:
@@ -416,6 +567,9 @@ def run_upgrade_worker():
             raise ValueError("无法确认升级事务。")
         new_id = _path_identity(candidate)
         _verify_binary(candidate, payload["digest"], PC_VERSION)
+        helper_id = _path_identity(helper)
+        with old.open("rb") as source:
+            old_digest = file_digest(source, "sha256").hexdigest()
         predecessor = _same_process_path(payload["pid"], old)
         (folder / "worker.json").write_text(str(os.getpid()), encoding="ascii")
         _mark(folder, "helper-ready")
@@ -463,7 +617,7 @@ def run_upgrade_worker():
                 raise RuntimeError("新版尚未退出，无法自动回退。") from error
             raise RuntimeError("新版未能启动或恢复原设备连接。")
         # Once the new GUI can issue commands, rollback is no longer safe.
-        _mark(folder, "success")
+        _record_success(folder, payload, old_digest, helper_id, process.pid)
     except Exception:
         if old_released:
             try:
@@ -486,6 +640,7 @@ def run_upgrade_worker():
 
     # Keep all post-commit work outside the rollback path, even if cleanup
     # raises an unexpected exception. The GUI reports a retained backup.
+    _clean_downloads(old, payload["digest"])
     try:
         _retry_locked(lambda: _remove_exact(backup, old_id))
     except (ValueError, OSError):
@@ -504,6 +659,7 @@ class Handoff:
     cleanup_until: float | None = None
     helper_until: float | None = None
     committed: bool = False
+    previous_id: tuple | None = None
     legacy = False
 
     def acknowledge(self):
@@ -541,21 +697,23 @@ class Handoff:
                 _close(self.handle)
                 return "cleanup-failed"
             return "cleaning"
-        keep_backup = (self.folder / "previous.exe").exists()
-        helper_locked = False
-        if self.helper_id is not None:
+        failed = False
+        for name, identity in (("previous.exe", self.previous_id if self.committed else None),
+                               ("helper.exe", self.helper_id)):
+            if identity is None:
+                continue
             try:
-                _remove_exact(self.folder / "helper.exe", self.helper_id)
+                _remove_exact(self.folder / name, identity)
             except (OSError, ValueError) as error:
                 if self.cleanup_until is None:
                     self.cleanup_until = monotonic() + 15
                 if (getattr(error, "winerror", None) in (5, 32, 33)
                         and monotonic() < self.cleanup_until):
                     return "pending" if self.recovery else "cleaning"
-                helper_locked = True
+                failed = True
         _close(self.handle)
-        _clear_tx(self.folder, worker=self.helper_id is None)
-        return "cleanup-failed" if keep_backup or helper_locked else "complete"
+        cleared = _clear_tx(self.folder, worker=self.helper_id is None, committed=self.committed)
+        return "complete" if cleared and not failed else "cleanup-failed"
 
     def finish_cleanup(self):
         """The user closed the window before the cleanup timer finished."""
@@ -697,6 +855,12 @@ def _legacy_handoff():
 
 def pending_handoff():
     if len(sys.argv) < 2 or sys.argv[1] not in (FLAG, START, ROLLBACK):
+        if sys.platform == "win32" and getattr(sys, "frozen", False):
+            from threading import Thread
+            # Digest verification may read two large executables. Keep it
+            # off the UI thread and never run it in the upgrade processes.
+            Thread(target=clean_completed_updates, args=(_exe(),),
+                   name="PowerModule update cleanup", daemon=True).start()
         return None
     if sys.argv[1] == FLAG:
         return _legacy_handoff()
@@ -726,7 +890,8 @@ def pending_handoff():
         except BaseException:
             _close(handle)
             raise
-    return Handoff(folder, old, handle, _resume(payload["resume"]), rollback, helper_id)
+    return Handoff(folder, old, handle, _resume(payload["resume"]), rollback, helper_id,
+                   previous_id=None if rollback else tuple(payload["identity"]))
 
 
 def _smoke_mode(directory):
@@ -771,7 +936,7 @@ def smoke_startup(window, app):
             finally:
                 subprocess.Popen = original_popen
             session = launch(successor, sha256(successor.read_bytes()).hexdigest(), PC_VERSION)
-            if not _exe().is_file() or (folder / TX_DIR / "previous.exe").exists():
+            if not _exe().is_file() or (session.folder / "previous.exe").exists():
                 session.abort()
                 raise AssertionError("canonical old EXE must still exist before commit")
             session.commit()

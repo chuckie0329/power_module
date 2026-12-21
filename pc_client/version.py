@@ -1,3 +1,3 @@
 """Independent desktop-client release version."""
 
-PC_VERSION = "1.4.2"
+PC_VERSION = "1.4.3"
