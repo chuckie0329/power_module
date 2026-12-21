@@ -231,6 +231,17 @@ class BleLink:
 
     async def open(self, received, disconnected):
         if self.allow_pairing and sys.platform == "win32":
+            if isinstance(self.target, str):
+                # A PC upgrade preserves only the address. A later manual
+                # connection needs the original device's WinRT advertisement.
+                try:
+                    found = await BleakScanner.find_device_by_address(
+                        self.target, timeout=4, service_uuids=[SERVICE])
+                except (BleakError, OSError) as error:
+                    raise DeviceError("BLE_RESCAN") from error
+                if found is None or found.address.lower() != self.target.lower():
+                    raise DeviceError("BLE_RESCAN")
+                self.target = found
             await pair_windows_device(self.target)
         self.received = received
         # WinRT's UUID-filtered discovery can fail with ERROR_BAD_COMMAND.

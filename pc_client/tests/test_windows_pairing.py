@@ -76,6 +76,40 @@ class PairingTests(unittest.IsolatedAsyncioTestCase):
         self.pairing.pair_with_protection_level_async.assert_not_called()
         self.device.close.assert_called_once()
 
+    async def test_manual_reconnect_after_upgrade_refreshes_same_advertisement_before_gatt(self):
+        self.selected.address = "AB:02:03:04:05:06"
+        self.selected.details.adv.bluetooth_address = 0xAB0203040506
+        self.pairing.is_paired = True
+        address = self.selected.address.lower()
+        link = BleLink(address)
+        link.allow_pairing = True
+        ble = SimpleNamespace(connect=AsyncMock(), start_notify=AsyncMock())
+        with patch("pc_client.connection.sys.platform", "win32"), patch(
+            "pc_client.connection.BleakScanner.find_device_by_address", return_value=self.selected
+        ) as scan, patch("pc_client.connection.BleakClient", return_value=ble) as factory:
+            await link.open(Mock(), Mock())
+        scan.assert_awaited_once_with(address, timeout=4, service_uuids=[SERVICE])
+        self.factory.from_bluetooth_address_with_bluetooth_address_type_async.assert_awaited_once_with(
+            0xAB0203040506, Address.RANDOM)
+        self.pairing.custom.pair_with_protection_level_async.assert_not_called()
+        self.assertIs(factory.call_args.args[0], self.selected)
+        ble.connect.assert_awaited_once()
+
+    async def test_manual_reconnect_rejects_missing_device_wrong_address_or_wrong_service(self):
+        address = "01:02:03:04:05:06"
+        self.selected.address = address
+        self.selected.details.adv.advertisement.service_uuids = []
+        for result in (None, SimpleNamespace(address="01:02:03:04:05:07"), self.selected, OSError("private")):
+            link = BleLink(address)
+            link.allow_pairing = True
+            with self.subTest(result=result), patch("pc_client.connection.sys.platform", "win32"), patch(
+                "pc_client.connection.BleakScanner.find_device_by_address", side_effect=[result]
+            ), patch("pc_client.connection.BleakClient") as factory:
+                with self.assertRaisesRegex(DeviceError, "^BLE_RESCAN$"):
+                    await link.open(Mock(), Mock())
+                factory.assert_not_called()
+        self.enum.create_from_id_async.assert_not_awaited()
+
     async def test_unrelated_advertisement_is_never_paired(self):
         self.selected.details.adv.advertisement.service_uuids = ["0xA000"]
         with self.assertRaisesRegex(DeviceError, "BLE_RESCAN"):
@@ -176,22 +210,27 @@ class LinkPairingTests(unittest.IsolatedAsyncioTestCase):
         for manual in (True, False):
             with self.subTest(manual=manual):
                 events = []
-                link = BleLink("selected")
+                selected = SimpleNamespace(address="01:02:03:04:05:06")
+                link = BleLink(selected if manual else selected.address)
                 link.allow_pairing = manual
                 ble = SimpleNamespace(connect=AsyncMock(side_effect=lambda: events.append("connect")),
                     start_notify=AsyncMock(side_effect=lambda uuid, callback: events.append(uuid)))
                 def pair(target):
-                    self.assertEqual(target, "selected")
+                    self.assertIs(target, selected)
                     events.append("pair")
                 with patch("pc_client.connection.sys.platform", "win32"), patch(
                     "pc_client.connection.pair_windows_device", new=AsyncMock(side_effect=pair)
-                ), patch("pc_client.connection.BleakClient", return_value=ble) as factory:
+                ), patch("pc_client.connection.BleakScanner.find_device_by_address") as scan, patch(
+                    "pc_client.connection.BleakClient", return_value=ble
+                ) as factory:
                     await link.open(Mock(), Mock())
+                scan.assert_not_awaited()
+                self.assertEqual(factory.call_args.args[0], selected if manual else selected.address)
                 self.assertEqual(events, (["pair"] if manual else []) + ["connect", RESPONSE, STATE])
                 self.assertNotIn("pair", factory.call_args.kwargs)  # Do not enter Bleak ConfirmOnly.
 
     async def test_failed_pairing_never_starts_gatt(self):
-        link = BleLink("selected")
+        link = BleLink(SimpleNamespace(address="01:02:03:04:05:06"))
         link.allow_pairing = True
         with patch("pc_client.connection.sys.platform", "win32"), patch(
             "pc_client.connection.pair_windows_device", new=AsyncMock(side_effect=DeviceError("BLE_PAIR_CANCELLED"))

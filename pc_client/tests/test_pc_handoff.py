@@ -64,6 +64,44 @@ class HandoffTests(TestCase):
 
 
 class CanonicalHandoffTests(TestCase):
+    def test_success_allows_use_during_locked_helper_cleanup_then_finishes_on_close(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / h.TX_DIR
+            root.mkdir()
+            handoff = h.Handoff(root, root.parent / h.CANONICAL, 42, None, helper_id=(1, 2))
+            locked = PermissionError()
+            locked.winerror = 32
+            with patch.object(h, "_close") as close, patch.object(h, "_exited", return_value=False) as exited, \
+                    patch.object(h, "_remove_exact", side_effect=[locked, locked, None]) as remove, \
+                    patch.object(h, "sleep") as sleep:
+                handoff.acknowledge()
+                self.assertEqual(handoff.poll(), "pending")
+                h._mark(root, "success")
+                self.assertEqual(handoff.poll(), "cleaning")
+                remove.assert_not_called()
+                exited.return_value = True
+                self.assertEqual(handoff.poll(), "cleaning")
+                self.assertTrue((root / "success").is_file())
+                close.assert_not_called()
+                handoff.finish_cleanup()
+                sleep.assert_called_once()
+                close.assert_called_once_with(42)
+                self.assertFalse(root.exists())
+
+    def test_stuck_helper_after_success_preserves_files_without_blocking_exit(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            handoff = h.Handoff(root, root / h.CANONICAL, 42, None)
+            h._mark(root, "success")
+            h._mark(root, "previous.exe")
+            with patch.object(h, "_close") as close, patch.object(h, "_exited", return_value=False), \
+                    patch.object(h, "monotonic", side_effect=[0, 0, h.TIMEOUT + 16]):
+                self.assertEqual(handoff.poll(), "cleaning")
+                self.assertEqual(handoff.poll(), "cleanup-failed")
+                close.assert_called_once_with(42)
+                self.assertTrue((root / "previous.exe").exists())
+                self.assertTrue((root / "success").exists())
+
     def test_canonical_rollback_never_overwrites_unknown_file(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

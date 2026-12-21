@@ -447,24 +447,23 @@ def run_upgrade_worker():
         finally:
             _close(image_lock)
         deadline = monotonic() + TIMEOUT
+        ready = False
         while monotonic() < deadline:
             if process.poll() is not None or (folder / "rejected").exists():
                 break
             if (folder / "ready").is_file():
-                # Acknowledge startup before dropping the rollback file.
-                _mark(folder, "success")
-                try:
-                    _retry_locked(lambda: _remove_exact(backup, old_id))
-                except (ValueError, OSError):
-                    pass  # UI reports retained backup once helper exits.
-                return 0
+                ready = True
+                break
             sleep(0.05)
-        _mark(folder, "abort")
-        try:
-            process.wait(timeout=20)
-        except subprocess.TimeoutExpired as error:
-            raise RuntimeError("新版尚未退出，无法自动回退。") from error
-        raise RuntimeError("新版未能启动或恢复原设备连接。")
+        if not ready:
+            _mark(folder, "abort")
+            try:
+                process.wait(timeout=20)
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError("新版尚未退出，无法自动回退。") from error
+            raise RuntimeError("新版未能启动或恢复原设备连接。")
+        # Once the new GUI can issue commands, rollback is no longer safe.
+        _mark(folder, "success")
     except Exception:
         if old_released:
             try:
@@ -485,6 +484,14 @@ def run_upgrade_worker():
         if predecessor is not None:
             _close(predecessor)
 
+    # Keep all post-commit work outside the rollback path, even if cleanup
+    # raises an unexpected exception. The GUI reports a retained backup.
+    try:
+        _retry_locked(lambda: _remove_exact(backup, old_id))
+    except (ValueError, OSError):
+        pass
+    return 0
+
 
 @dataclass
 class Handoff:
@@ -495,6 +502,8 @@ class Handoff:
     recovery: bool = False
     helper_id: tuple | None = None
     cleanup_until: float | None = None
+    helper_until: float | None = None
+    committed: bool = False
     legacy = False
 
     def acknowledge(self):
@@ -512,12 +521,26 @@ class Handoff:
                 pass
 
     def poll(self):
-        if not self.recovery and ((self.folder / "abort").exists() or
-                (_exited(self.handle) and not (self.folder / "success").is_file())):
-            _close(self.handle)
-            return "abort"
-        if not _exited(self.handle):
-            return "pending"
+        """Only 'pending' keeps the GUI locked. 'cleaning' still needs polls."""
+        exited = _exited(self.handle)
+        if not self.recovery and not self.committed:
+            success = (self.folder / "success").is_file()
+            if (self.folder / "abort").exists() or (exited and not success):
+                _close(self.handle)
+                return "abort"
+            if not success:
+                return "pending"
+            self.committed = True
+        if not exited:
+            if self.recovery:
+                return "pending"
+            if self.helper_until is None:
+                self.helper_until = monotonic() + TIMEOUT + 15
+            if monotonic() >= self.helper_until:
+                # A stuck helper may still own the files. Leave them untouched.
+                _close(self.handle)
+                return "cleanup-failed"
+            return "cleaning"
         keep_backup = (self.folder / "previous.exe").exists()
         helper_locked = False
         if self.helper_id is not None:
@@ -528,11 +551,16 @@ class Handoff:
                     self.cleanup_until = monotonic() + 15
                 if (getattr(error, "winerror", None) in (5, 32, 33)
                         and monotonic() < self.cleanup_until):
-                    return "pending"
+                    return "pending" if self.recovery else "cleaning"
                 helper_locked = True
         _close(self.handle)
         _clear_tx(self.folder, worker=self.helper_id is None)
         return "cleanup-failed" if keep_backup or helper_locked else "complete"
+
+    def finish_cleanup(self):
+        """The user closed the window before the cleanup timer finished."""
+        while self.poll() == "cleaning":
+            sleep(0.2)
 
 
 def complete_legacy_install(old, old_id):
@@ -767,10 +795,15 @@ def smoke_handoff(handoff, app):
 
     timer = QTimer(app)
     timer.setInterval(50)
+    backup_lock = None
 
     def poll():
+        nonlocal backup_lock
         result = handoff.poll()
-        if result == "pending":
+        if result == "cleaning" and backup_lock is not None:
+            _close(backup_lock)
+            backup_lock = None
+        if result in ("pending", "cleaning"):
             return
         timer.stop()
         if mode == "failure" and not handoff.recovery:
@@ -782,6 +815,7 @@ def smoke_handoff(handoff, app):
         app.exit(0 if marker == expected else 1)
 
     def visible():
+        nonlocal backup_lock
         if not any(widget.isVisible() and PC_VERSION in widget.windowTitle()
                    for widget in app.topLevelWidgets()):
             app.exit(1)
@@ -789,6 +823,10 @@ def smoke_handoff(handoff, app):
         if mode == "failure" and not handoff.recovery:
             handoff.reject()
         else:
+            if mode == "success":
+                # Hold the backup open without FILE_SHARE_DELETE. The helper
+                # can finish only after we observe the GUI's unlock state.
+                backup_lock = _file(handoff.folder / "previous.exe", 0x80000000, 1)
             handoff.acknowledge()
         timer.timeout.connect(poll)
         timer.start()

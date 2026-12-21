@@ -80,6 +80,8 @@ PC v1.4.1 会在内存中保留最近一次 BLE 自动重连的结果。保持�
 
 PC 自动切换需要 Windows 正式 EXE 及可写的客户端目录；源码模式仍支持手动选择固件。
 
+从 v1.4.2 起，固定路径版重连原设备后会显示「升级确认中」。升级确认成功后即可操作，旧文件在后台清理。若显示「等待数据」，请等设备返回最新状态再调整输出。升级后手动断开 BLE 再点「连接」，客户端会按原地址重新扫描设备。
+
 [firmware-bin]: https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.8/PowerModule-ESP32.bin
 [firmware-hex]: https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.8/PowerModule-ESP32.hex
 

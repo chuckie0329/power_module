@@ -246,6 +246,7 @@ class Window(QMainWindow):
         self.relay_cancel = Event()
         self.diagnostic_path = None
         self.pc_handoff = False
+        self.pc_cleanup = False
         self.saved_pc_resume = None
         self.connect_target = None
         self.switch_done = None
@@ -730,6 +731,8 @@ class Window(QMainWindow):
             self.update_dialog.check_all()
 
     def pc_upgrade_blocker(self):
+        if getattr(self, "pc_cleanup", False):
+            return "正在清理上次升级的临时文件，请稍后再升级客户端。"
         if self.info and not retains_outputs(self.info):
             applied = self.state.get("applied", {})
             if (time.monotonic() - self.last_receipt >= 6
@@ -943,8 +946,10 @@ class Window(QMainWindow):
         self.output_dirty = self.protection_dirty = self.opp_dirty = False
         self.load_group_details()
         self.state_read(state, time.monotonic(), False)
-        if "固件升级" not in self.jobs:
-            self.announce("设备已连接，可以直接操作。" if info.get("direct_control") else ERRORS["FIRMWARE_UPDATE"])
+        if self.pc_handoff:
+            self.announce("已连回原设备，正在确认客户端升级。确认后将自动解锁。")
+        elif "固件升级" not in self.jobs:
+            self.announce("设备已连接。" if info.get("direct_control") else ERRORS["FIRMWARE_UPDATE"])
         if not self.ble_recovering:
             self.update_sampling()
 
@@ -1614,10 +1619,16 @@ class Window(QMainWindow):
         if self.update_dialog is not None:
             self.update_dialog._render()
         direct = bool(self.info.get("direct_control"))
-        self.link_badge.setText(("已连接" if direct else "只读连接") if active
-                                else "等待数据" if connected else "未连接")
+        has_status = active and (not direct or (fresh and type(enabled) is bool))
+        if self.pc_handoff:
+            self.link_badge.setText("升级确认中" if connected else "客户端切换中")
+        elif has_status:
+            self.link_badge.setText("已连接" if direct else "只读连接")
+        else:
+            self.link_badge.setText("等待数据" if connected else "未连接")
         self.link_badge.setToolTip(ERRORS["FIRMWARE_UPDATE"] if connected and not direct else "")
-        dynamic(self.link_badge, "tone", "ok" if active else "warn" if connected else "")
+        dynamic(self.link_badge, "tone", "warn" if self.pc_handoff or (connected and not has_status)
+                else "ok" if has_status else "")
         mode = self.state.get("mode")
         state_text = "主输出开启" if enabled else "主输出关闭" if enabled is False else "主输出状态未知"
         if mode == "protect" and fresh:
@@ -1798,6 +1809,75 @@ class Window(QMainWindow):
         event.accept()
 
 
+def start_pc_handoff(window, handoff, app):
+    """Keep device controls locked only until the upgrade is committed."""
+    window.pc_handoff = True
+    window.worker.suspend_auto_recovery = True
+    window.setEnabled(False)
+    window.announce("正在重新连接原设备并读取状态…" if handoff.resume else "正在完成客户端切换…")
+    window.render()
+    timer = QTimer(window)
+    timer.setInterval(200)
+    acknowledged = False
+
+    def check_switch():
+        # A rollback helper can exit as soon as the old process attaches,
+        # before that process has finished reconnecting to the device.
+        if handoff.recovery and not acknowledged:
+            return
+        state = handoff.poll()
+        if state == "pending":
+            if acknowledged and handoff.resume and window.info.get("device_id") != handoff.resume["device_id"]:
+                handoff.reject("新版客户端连接在切换时中断。")
+            return
+        if state != "cleaning":
+            timer.stop()
+        if state == "abort":
+            # Do not send the normal graceful disconnect during a rollback.
+            window.worker.stop()
+            app.exit(1)
+            return
+
+        was_cleaning = window.pc_cleanup
+        window.pc_cleanup = state == "cleaning"
+        if not was_cleaning:
+            window.pc_handoff = False
+            window.worker.suspend_auto_recovery = False
+            window.setEnabled(True)
+            window.render()
+        if state == "cleanup-failed":
+            warning = "部分升级文件未能清理，已保留在原目录。"
+            window.announce((window.message.text() if was_cleaning else "客户端已启动。") + warning, True)
+        elif was_cleaning:
+            # Never replace a newer device message when cleanup finishes.
+            return
+        elif handoff.legacy:
+            window.announce("已恢复 PowerModule-PC.exe。下次请从原快捷方式启动。")
+        elif handoff.recovery:
+            window.announce("升级未能完成，已恢复可运行的客户端。", True)
+        else:
+            window.announce("客户端升级完成。")
+
+    def ready(error):
+        nonlocal acknowledged
+        if handoff.recovery:
+            acknowledged = True
+            return
+        if (error or not window.isVisible() or window.windowIcon().isNull()
+                or PC_VERSION not in window.windowTitle()
+                or (handoff.resume and window.info.get("device_id") != handoff.resume["device_id"])):
+            handoff.reject(error or "新版未能完成初始化或确认原设备。")
+            window.announce("升级未能完成，正在等待回退。", True)
+            return
+        handoff.acknowledge()
+        acknowledged = True
+
+    timer.timeout.connect(check_switch)
+    timer.start()
+    QTimer.singleShot(0, lambda: window.resume_pc_link(handoff.resume, ready))
+    return timer
+
+
 def main():
     worker_exit = run_upgrade_worker()
     if worker_exit is not None:
@@ -1817,52 +1897,7 @@ def main():
     if smoke_startup(window, app) or (handoff and smoke_handoff(handoff, app)):
         return app.exec()
     if handoff:
-        window.pc_handoff = True
-        window.worker.suspend_auto_recovery = True
-        window.setEnabled(False)
-        window.announce("正在完成客户端切换…")
-        timer = QTimer(window)
-        timer.setInterval(200)
-        acknowledged = False
-
-        def check_switch():
-            if acknowledged and handoff.resume and window.info.get("device_id") != handoff.resume["device_id"]:
-                handoff.reject("新版客户端连接在切换时中断。")
-            state = handoff.poll()
-            if state == "pending":
-                return
-            timer.stop()
-            if state == "abort":
-                # Do not send the normal graceful disconnect during a rollback.
-                window.worker.stop()
-                app.exit(1)
-                return
-            window.pc_handoff = False
-            window.worker.suspend_auto_recovery = False
-            window.setEnabled(True)
-            if state == "complete" and handoff.legacy:
-                window.announce("已恢复 PowerModule-PC.exe。下次请从原快捷方式启动。")
-            elif handoff.recovery:
-                window.announce("升级未能完成，已恢复可运行的客户端。", True)
-            else:
-                window.announce("新版已启动，但未能清理旧版文件；原文件已保留。" if state == "cleanup-failed"
-                                else "客户端升级完成。", state == "cleanup-failed")
-            window.render()
-
-        def ready(error):
-            nonlocal acknowledged
-            if error or not window.isVisible() or window.windowIcon().isNull() or PC_VERSION not in window.windowTitle():
-                handoff.reject(error or "新版未能完成界面初始化。")
-                return
-            handoff.acknowledge()
-            acknowledged = True
-
-        def start_switch():
-            window.resume_pc_link(handoff.resume, ready)
-
-        timer.timeout.connect(check_switch)
-        timer.start()
-        QTimer.singleShot(0, start_switch)
+        start_pc_handoff(window, handoff, app)
     if len(sys.argv) == 3 and sys.argv[1] == "--release-smoke-test":
         from pathlib import Path
 
@@ -1941,4 +1976,8 @@ def main():
                 app.exit(result)
 
         QTimer.singleShot(0, verify_frozen_catalog)
-    return app.exec()
+    result = app.exec()
+    if window.pc_cleanup:
+        # The window and the device connection have already closed.
+        handoff.finish_cleanup()
+    return result
