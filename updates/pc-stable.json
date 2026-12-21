@@ -2,11 +2,11 @@
   "schema": 1,
   "kind": "pc",
   "stable": {
-    "version": "1.4.0",
+    "version": "1.4.1",
     "target": "windows-x64",
-    "url": "https://github.com/chuckie0329/power_module/releases/download/pc-v1.4.0/PowerModule-PC.exe",
-    "sha256": "9e477d07eeda8b48e1b323df6048ae88f5f526a87b4f1cc8db31a23461a4450c",
-    "size": 39067130,
-    "notes": "本机 MCP 无需令牌：请复制新 Codex 配置替换旧配置后重启。默认只读，硬件控制仍需临时授权。新增清除输出曲线。"
+    "url": "https://github.com/chuckie0329/power_module/releases/download/pc-v1.4.1/PowerModule-PC.exe",
+    "sha256": "e7465bad1fd05294b1fb16df950111a962f3bd26bb87626325d2f983481ab49b",
+    "size": 39072971,
+    "notes": "改进 BLE 重连，握手超时后重新订阅并重试只读请求，显示失败阶段。搭配 ESP32 v1.2.8 可通过机壳 USB 数据口导出握手诊断。不会重放控制命令。"
   }
 }

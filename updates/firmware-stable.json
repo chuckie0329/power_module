@@ -2,12 +2,12 @@
   "schema": 1,
   "kind": "firmware",
   "stable": {
-    "version": "1.2.7",
+    "version": "1.2.8",
     "target": "PowerModule-ESP32",
-    "url": "https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.7/PowerModule-ESP32.bin",
-    "sha256": "d43b9bd428c29ae25da8a42584849a0bad7cfaa6fde016a011134e8bdd397a1a",
-    "size": 669248,
-    "notes": "BLE 状态通知在发送资源不足时退避；USB 诊断新增发送失败来源和内存快照。升级前关闭主输出和两路继电器。",
+    "url": "https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.8/PowerModule-ESP32.bin",
+    "sha256": "58f05b171900e567abd906f6fc3234a7f8848fc45292c7016f4e501abad94178",
+    "size": 670096,
+    "notes": "改善 BLE 重连时的 MTU 和订阅恢复，优先完成应答，缓冲不足时暂停遥测。新增 USB 握手诊断。升级前关闭主输出、K1 和 K2，建议使用 USB 有线连接。",
     "protocol": 1
   }
 }
