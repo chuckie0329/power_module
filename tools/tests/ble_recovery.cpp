@@ -1,4 +1,5 @@
 #include "BleRecovery.h"
+#include "BleHandshake.h"
 #include <cassert>
 
 using pm::BlePeerState;
@@ -32,6 +33,32 @@ struct Link {
 };
 
 int main() {
+    // The remote can complete MTU exchange and enable indications before
+    // NimBLE delivers CONNECT. Selecting the same handle preserves that event.
+    pm::BleSubscriptions peer;
+    peer.update(0, peer.kResponse, true);
+    peer.select(0);
+    assert(peer.current() == 1);
+    peer.update(0, peer.kState, true);
+    peer.disconnected(1);
+    assert(peer.current() == 3);
+    peer.update(0, peer.kResponse, false);
+    assert(peer.current() == 2 && peer.ever() == 3);
+    peer.disconnected(0);
+    peer.select(0);  // The controller recycles handles.
+    assert(!peer.current() && !peer.ever());
+    peer.update(0, peer.kState, true);
+    peer.select(1);
+    assert(!peer.current() && !peer.ever());
+    assert(pm::effectiveMtu(0) == 23 && pm::effectiveMtu(23) == 23 && pm::effectiveMtu(247) == 247);
+
+    constexpr uint32_t start = UINT32_MAX - 500;
+    constexpr uint32_t fallback = start + pm::kStateOnlyGraceMs;
+    assert(!pm::canStreamBle(false, false, start, fallback));
+    assert(pm::canStreamBle(false, false, fallback, fallback));
+    assert(!pm::canStreamBle(false, true, fallback, fallback));
+    assert(pm::canStreamBle(true, true, start, fallback));
+
     Link healthy;
     recoverBleLink(healthy);
     assert(!healthy.disconnects && !healthy.clears && !healthy.starts);

@@ -16,6 +16,8 @@ enum class DiagEvent : uint8_t {
     BleMemoryBaselinePool = 17, BleMemoryBaselineHeap,
     BleMemoryPressurePool = 19, BleMemoryPressureHeap,
     BleMemoryDisconnectedPool = 21, BleMemoryDisconnectedHeap,
+    BleFirstWrite = 23, BleWriteRejected, BleFirstReply, BleFirstReplyConfirmed,
+    BleNotifyLowWater = 27, BleSessionSummary, BleFirstCommand,
 };
 
 struct DiagnosticRecord {

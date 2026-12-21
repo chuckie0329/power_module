@@ -57,6 +57,7 @@ ERRORS = {
     "OCP_UNIT_UNKNOWN": "请先用面板上的 OCP 阈值校对单位。",
     "OCP_UNIT_MISMATCH": "面板输入值与设备读回不匹配，请核对当前组的 OCP 阈值。",
     "REPLY_TIMEOUT": "等待设备应答超时。",
+    "BAD_FRAGMENT": "蓝牙命令分片未能正确重组，请重新扫描连接。",
     "REARM_REQUIRED": "新设定已写入，主输出已关闭。确认设定后可重新开启。",
     "BUSY": "设备正在处理上一条命令。",
     "BAD_OP": "设备固件尚未提供此功能。",

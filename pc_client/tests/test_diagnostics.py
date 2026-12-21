@@ -40,6 +40,52 @@ class DiagnosticProtocolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((unknown["event"], unknown["code"], unknown["a"]), ("unknown", 55, -2147483648))
         self.assertEqual(json.loads(serialize(log, "1.2.4", "1.0.6"))["client"], "1.0.6")
 
+    async def test_ble_session_export_preserves_wire_values_and_decodes_each_stage(self):
+        events = [
+            [1, 101, 23, 23, 10],
+            [2, 101, 24, 23, 10],
+            [3, 503, 29, 95, 8],
+            [4, 504, 25, 23, 52],
+            [5, 1420, 26, 52, 916],
+            [6, 2000, 27, 6, 12],
+            [7, 2400, 28, 247, 3],
+        ]
+        log = await read_snapshot(AsyncMock(side_effect=[info(1, 8), page(8, events)]))
+        payload = json.loads(serialize(log, "1.2.8", PC_VERSION))
+        self.assertEqual(payload["schema"], 1)
+        rows = payload["events"]
+        self.assertEqual([[e["seq"], e["uptime_ms"], e["code"], e["a"], e["b"]] for e in rows], events)
+        self.assertEqual([e["event"] for e in rows], [
+            "ble_first_write", "ble_write_rejected", "ble_first_command", "ble_first_reply",
+            "ble_first_reply_confirmed", "ble_notify_low_water", "ble_session_summary",
+        ])
+        first, rejected, command, reply, confirmed, pool, summary = rows
+        for row in (first, rejected):
+            self.assertEqual((row["mtu"], row["flags"]), (23, 10))
+            self.assertIs(row["rsp_subscribed"], False)
+            self.assertIs(row["state_subscribed"], True)
+            self.assertIs(row["secure"], False)
+            self.assertIs(row["encrypted"], True)
+        self.assertEqual((command["bytes"], command["fragments"]), (95, 8))
+        self.assertEqual(set(command), {"seq", "uptime_ms", "code", "event", "a", "b", "bytes", "fragments"})
+        self.assertEqual((reply["mtu"], reply["fragments"]), (23, 52))
+        self.assertEqual((confirmed["fragments"], confirmed["elapsed_ms"]), (52, 916))
+        self.assertEqual((pool["free_blocks"], pool["total_blocks"]), (6, 12))
+        self.assertEqual((summary["mtu"], summary["ever_subscribed"]), (247, 3))
+        self.assertIs(summary["rsp_ever_subscribed"], True)
+        self.assertIs(summary["state_ever_subscribed"], True)
+        self.assertNotIn("rsp_subscribed", summary)
+
+    async def test_ble_write_flags_are_independent_of_session_history(self):
+        fields = ("rsp_subscribed", "state_subscribed", "secure", "encrypted")
+        events = [[i + 1, 0, 23, 247, 1 << i] for i in range(4)]
+        events.extend([[5, 0, 28, 247, 1], [6, 0, 28, 247, 2]])
+        rows = (await read_snapshot(AsyncMock(side_effect=[info(1, 7), page(7, events)])))["events"]
+        for i, field in enumerate(fields):
+            self.assertEqual([key for key in fields if rows[i][key]], [field])
+        self.assertEqual([(r["rsp_ever_subscribed"], r["state_ever_subscribed"]) for r in rows[4:]],
+                         [(True, False), (False, True)])
+
     async def test_empty_and_fully_overwritten_snapshots(self):
         worker = AsyncMock(return_value=info(1, 1))
         log = await read_snapshot(worker)

@@ -42,6 +42,8 @@ class BleRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(c.latest["applied"]["enabled"])
         c.call.assert_awaited_once_with("get_state")
         self.worker.connected.emit.assert_called_once()
+        self.assertEqual(c.last_ble_recovery[1]["outcome"], "success")
+        self.assertEqual(c.last_ble_recovery[1]["attempts"][0]["reason"], "")
         await c.close(graceful=False)
 
     async def test_wrong_identity_stops_without_readback(self):
@@ -60,6 +62,10 @@ class BleRecoveryTests(unittest.IsolatedAsyncioTestCase):
         c.call.assert_not_awaited()
         self.worker.connected.emit.assert_not_called()
         self.assertFalse(c.ready)
+        self.assertEqual(c.last_ble_recovery[1]["outcome"], "wrong_device")
+        self.assertEqual(c.last_ble_recovery[1]["attempts"], [
+            {"attempt": 1, "stage": "核对设备身份", "reason": "设备身份不匹配"},
+        ])
 
     async def test_cancellation_waits_for_transport_cleanup(self):
         c = self.client
@@ -78,6 +84,8 @@ class BleRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(cancel, 1)
         self.assertIsNone(c.recovery_task)
         self.assertFalse(c.closing)
+        self.assertEqual(c.last_ble_recovery[1]["outcome"], "cancelled")
+        self.assertFalse(c.last_ble_recovery[1]["attempts"])
         c.connect.assert_not_awaited()
 
     async def test_ota_loss_does_not_schedule_normal_recovery(self):

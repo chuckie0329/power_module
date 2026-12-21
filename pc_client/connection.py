@@ -1,5 +1,6 @@
 import asyncio
 from base64 import b64encode
+from datetime import datetime, timezone
 import re
 import secrets
 import sys
@@ -16,7 +17,7 @@ from serial.tools import list_ports
 from pc_client.diagnostics import InvalidDiagnosticReply, read_snapshot
 from pc_client.relay_sequence import output_profile, validate_steps
 from pc_client.protocol import (
-    COMMAND, HEARTBEAT, RESPONSE, SERVICE, STATE, VERSION,
+    COMMAND, HEADER, HEARTBEAT, RESPONSE, SERVICE, STATE, VERSION,
     Fragments, Lines, decode, encode, fragments,
 )
 
@@ -215,6 +216,10 @@ class BleLink:
         self.lock = asyncio.Lock()
         self.number = 0
         self.allow_pairing = False
+        self.stage = "建立蓝牙连接和发现服务"
+        # A new WinRT session can initially report the previous MTU. Start
+        # with 20-byte ATT values until this peer demonstrates a larger size.
+        self.command_mtu = 23
 
     @staticmethod
     async def scan():
@@ -227,6 +232,7 @@ class BleLink:
     async def open(self, received, disconnected):
         if self.allow_pairing and sys.platform == "win32":
             await pair_windows_device(self.target)
+        self.received = received
         # WinRT's UUID-filtered discovery can fail with ERROR_BAD_COMMAND.
         self.client = BleakClient(
             self.target, timeout=15,
@@ -234,20 +240,38 @@ class BleLink:
             winrt={"use_cached_services": False},
         )
         await self.client.connect()
-        for characteristic in (RESPONSE, STATE):
-            assembler = Fragments()
-
-            def on_notify(_sender, packet, reader=assembler):
-                if line := reader.feed(packet):
-                    received(line)
-
-            await self.client.start_notify(characteristic, on_notify)
+        self.stage = "订阅命令应答"
+        await self._subscribe(RESPONSE)
+        self.stage = "订阅状态"
+        await self._subscribe(STATE)
         await asyncio.sleep(0.25)
+
+    async def _subscribe(self, characteristic):
+        reader = Fragments()
+
+        def on_notify(_sender, packet):
+            if line := reader.feed(packet):
+                if characteristic == RESPONSE:
+                    self.received(line, reader.payload_size + HEADER.size + 3)
+                else:
+                    self.received(line)
+
+        async with asyncio.timeout(self.timeout):
+            await self.client.start_notify(characteristic, on_notify)
+
+    async def resubscribe_response(self):
+        # Unregister the previous callback before installing a new assembler.
+        # Repeated start_notify alone leaks WinRT handlers.
+        self.stage = "重新订阅命令应答"
+        async with asyncio.timeout(5):
+            await self.client.stop_notify(RESPONSE)
+            await self._subscribe(RESPONSE)
 
     async def send(self, line):
         async with self.lock:
             self.number = (self.number + 1) & 0xFFFF
-            for fragment in fragments(line, self.number, self.client.mtu_size):
+            mtu = min(self.command_mtu, self.client.mtu_size)
+            for fragment in fragments(line, self.number, mtu):
                 await self.client.write_gatt_char(COMMAND, fragment, response=True)
 
     async def beat(self, client_id):
@@ -261,6 +285,25 @@ class BleLink:
 BLE_RECOVERY_DELAYS = (1, 2, 4, 8)
 
 
+def _recovery_problem(error):
+    # Never include a raw WinRT exception, device address or command bytes.
+    if isinstance(error, DeviceError):
+        return {
+            "BAD_FRAGMENT": "命令分片不完整",
+            "REPLY_TIMEOUT": "等待应答超时",
+            "BLE_AUTH_REQUIRED": "认证失败",
+            "BAD_VERSION": "设备信息与当前协议不兼容",
+            "READBACK_MISMATCH": "输出或继电器状态不完整",
+            "OTA_DEVICE": "设备身份不匹配",
+            "SX_TIMEOUT": "测量数据已过期",
+            "LINK_ERROR": "连接已中断",
+            "BUSY": "上一条连接仍在关闭",
+        }.get(error.code, "设备拒绝请求")
+    if isinstance(error, TimeoutError):
+        return "操作超时"
+    return "系统蓝牙服务返回错误"
+
+
 class Client:
     def __init__(self, worker):
         self.worker = worker
@@ -271,6 +314,7 @@ class Client:
         self.client_id = 0
         self.sequence = secrets.randbelow(1 << 28)
         self.pending = {}
+        self.handshake_waiter = None
         self.heartbeat = None
         self.monitor = None
         self.time_received = 0.0
@@ -279,6 +323,8 @@ class Client:
         self.diagnosing = False
         self.relay_epoch = 0
         self.recovery_task = None
+        self.recovery_stage = ""
+        self.last_ble_recovery = None
         self.lost_link = None
         self.state_received = 0.0
 
@@ -302,22 +348,27 @@ class Client:
                 self.latest = {}
                 link = SerialLink(target, baudrate=115200)
                 info = await self.identify(link)
-            if info.get("v") != VERSION or not info.get("device_id"):
+            if (not isinstance(info, dict) or info.get("v") != VERSION
+                    or not isinstance(info.get("device_id"), str) or not info["device_id"]):
                 raise DeviceError("BAD_VERSION")
-            if self.link is not link:
+            if self.link is not link or self.lost_link is link:
                 raise DeviceError("LINK_ERROR")
             if expected_device is not None:
                 if info["device_id"] != expected_device:
+                    if recovery:
+                        link.stage = "核对设备身份"
                     raise DeviceError("OTA_DEVICE")
-                reply = await self.call("get_state")
+                reply = await self._handshake_read(link, "get_state")
                 applied = reply.get("applied")
-                if (self.link is not link or not isinstance(applied, dict)
-                        or any(type(applied.get(k)) is not bool for k in ("enabled", "relay1", "relay2"))):
+                if self.link is not link or self.lost_link is link:
                     raise DeviceError("LINK_ERROR")
+                if not isinstance(applied, dict) or any(
+                        type(applied.get(k)) is not bool for k in ("enabled", "relay1", "relay2")):
+                    raise DeviceError("READBACK_MISMATCH")
                 measured = reply.get("measured")
                 if recovery and (not isinstance(measured, dict) or measured.get("fresh") is not True
                                  or self.latest.get("measured", {}).get("fresh") is not True):
-                    raise DeviceError("LINK_ERROR")
+                    raise DeviceError("SX_TIMEOUT")
             self.info = info
             self.ready = True
             self.monitor = asyncio.create_task(self.monitor_link(link))
@@ -334,17 +385,41 @@ class Client:
             ):
                 raise DeviceError("BLE_AUTH_REQUIRED") from error
             raise
+        finally:
+            if recovery:
+                self.recovery_stage = getattr(link, "stage", "建立蓝牙连接")
 
     async def identify(self, link):
         self.link = link
         self.lost_link = None
         await link.open(
-            lambda line: self.receive(line) if self.link is link else None,
+            lambda line, mtu=None: self.receive(line, mtu) if self.link is link else None,
             lambda reason: self.lost(link, reason),
         )
-        return (await self.call("get_info"))["data"]
+        return (await self._handshake_read(link, "get_info")).get("data")
 
-    def receive(self, line):
+    async def _handshake_read(self, link, op):
+        if op not in ("get_info", "get_state"):
+            raise ValueError("Only read-only handshake requests can be retried")
+        if link.name != "ble":
+            return await self.call(op)
+        stage = "读取设备信息" if op == "get_info" else "读回设备状态"
+        link.stage = stage
+        try:
+            return await self.call(op)
+        except DeviceError as error:
+            if (error.code not in ("REPLY_TIMEOUT", "BAD_FRAGMENT")
+                    or self.link is not link or self.lost_link is link or self.closing):
+                raise
+            link.command_mtu = 23
+            if error.code == "REPLY_TIMEOUT":
+                await link.resubscribe_response()
+        if self.link is not link or self.lost_link is link or self.closing:
+            raise DeviceError("LINK_ERROR")
+        link.stage = stage
+        return await self.call(op)  # One retry with a fresh request ID.
+
+    def receive(self, line, response_mtu=None):
         message = decode(line)
         if message is None or message.get("type") not in ("reply", "state"):
             return
@@ -367,8 +442,19 @@ class Client:
                 }
                 if self.ready:
                     self.worker.state.emit(self.latest, self.time_received, message["type"] == "state")
-        waiter = self.pending.get(message.get("id"))
-        if message["type"] == "reply" and waiter and not waiter.done():
+        if message["type"] != "reply":
+            return
+        request_id = message.get("id")
+        waiter = self.pending.get(request_id) if type(request_id) is int else None
+        # The firmware cannot recover a request ID from invalid fragments.
+        # Only a single outstanding handshake read can consume this error.
+        if (request_id is None and message.get("ok") is False
+                and isinstance(message.get("fault"), dict) and message["fault"].get("code") == "BAD_FRAGMENT"
+                and len(self.pending) == 1 and self.handshake_waiter is not None):
+            waiter = self.handshake_waiter
+        if waiter and not waiter.done():
+            if response_mtu is not None and message.get("ok") is True:
+                self.link.command_mtu = max(self.link.command_mtu, response_mtu)
             waiter.set_result(message)
 
     def request(self, op, args=None, expected=None):
@@ -388,6 +474,8 @@ class Client:
         link = self.link
         waiter = asyncio.get_running_loop().create_future()
         self.pending[request["id"]] = waiter
+        if not self.ready and link.name == "ble" and op in ("get_info", "get_state"):
+            self.handshake_waiter = waiter
         try:
             async with asyncio.timeout(link.timeout):
                 await link.send(encode(request))
@@ -396,6 +484,8 @@ class Client:
             raise DeviceError("REPLY_TIMEOUT") from error
         finally:
             self.pending.pop(request["id"], None)
+            if self.handshake_waiter is waiter:
+                self.handshake_waiter = None
             if not waiter.done():
                 waiter.cancel()
             elif not waiter.cancelled():
@@ -555,7 +645,11 @@ class Client:
                     return reply
                 raise DeviceError("DIAG_BUSY")
 
-            return await read_snapshot(read), firmware
+            snapshot = await read_snapshot(read)
+            device = self.info.get("device_id")
+            if self.last_ble_recovery and device and hash(device) == self.last_ble_recovery[0]:
+                snapshot["pc_ble_recovery"] = self.last_ble_recovery[1]
+            return snapshot, firmware
         except InvalidDiagnosticReply as error:
             raise DeviceError("DIAG_PROTOCOL") from error
         finally:
@@ -692,26 +786,52 @@ class Client:
     async def recover_ble(self, target, device, reason):
         self.worker.recovery.emit(True, "蓝牙已断开，正在自动重连；主输出和继电器状态待查。")
         message = "蓝牙自动重连未成功，请手动连接。"
+        report = {"started_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                  "outcome": "failed", "attempts": []}
         try:
             await self.close(graceful=False, reason=reason)
-            for delay in BLE_RECOVERY_DELAYS:
+            address = target if isinstance(target, str) else getattr(target, "address", None)
+            for attempt, delay in enumerate(BLE_RECOVERY_DELAYS):
                 await asyncio.sleep(delay)
+                self.recovery_stage = "建立蓝牙连接"
+                problem = ""
                 try:
                     async with asyncio.timeout(30):
+                        # Keep the first attempt fast. Refresh a stale WinRT
+                        # device on alternate retries, matching only its address.
+                        if address and attempt % 2:
+                            self.recovery_stage = "重新扫描原设备"
+                            found = await BleakScanner.find_device_by_address(
+                                address, timeout=3, service_uuids=[SERVICE])
+                            if found is not None:
+                                target = found
+                            self.recovery_stage = "建立蓝牙连接"
                         await self.connect("ble", target, expected_device=device, recovery=True)
-                except DeviceError as error:
-                    if error.code == "OTA_DEVICE":
+                except asyncio.CancelledError:
+                    problem = "已取消"
+                    raise
+                except (DeviceError, BleakError, OSError, TimeoutError) as error:
+                    problem = _recovery_problem(error)
+                    if isinstance(error, DeviceError) and error.code == "OTA_DEVICE":
+                        report["outcome"] = "wrong_device"
                         message = "重连目标不是原设备，已停止。"
                         break
-                except (BleakError, OSError, TimeoutError):
-                    pass
+                    message = f"蓝牙自动重连失败，{self.recovery_stage}时{problem}。请重新扫描连接。"
                 else:
+                    report["outcome"] = "success"
                     message = "蓝牙已重连并读回状态，监看已恢复；中断的操作不会重放。"
                     break
+                finally:
+                    report["attempts"].append({"attempt": attempt + 1, "stage": self.recovery_stage,
+                                               "reason": problem})
         except asyncio.CancelledError:
+            report["outcome"] = "cancelled"
             message = "已取消蓝牙自动重连。"
             raise
         finally:
+            # Use a process-local match key only to avoid attaching a PC log
+            # to a different unit's USB export. Never export this key.
+            self.last_ble_recovery = (hash(device), report)
             self.recovery_task = None
             self.worker.recovery.emit(False, message)
 

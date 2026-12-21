@@ -12,6 +12,7 @@
 #include "DiagnosticLog.h"
 #include "BleQuality.h"
 #include "BleNotifyBackoff.h"
+#include "BleHandshake.h"
 #include "Protocol.h"
 
 namespace pm {
@@ -91,8 +92,11 @@ private:
     std::atomic<uint16_t> handle_{BLE_HS_CONN_HANDLE_NONE};
     std::atomic<uint16_t> mtu_{23};
     std::atomic<bool> secure_{false};
-    std::atomic<bool> rspSubscribed_{false};
-    std::atomic<bool> stateSubscribed_{false};
+    BleSubscriptions subscriptions_;  // Host task only.
+    bool writeRejectedLogged_ = false;
+    std::atomic<uint8_t> subscribed_{0};
+    std::atomic<bool> sawWrite_{false};
+    std::atomic<uint32_t> stateOnlyAt_{0};
     std::atomic<uint32_t> securityUntil_{0};
     std::atomic<int> indicationStatus_{0};
     uint32_t lastGeneration_ = 0;
@@ -110,6 +114,10 @@ private:
     BleNotifyBackoff notifyBackoff_;
     bool memoryBaselineLogged_ = false;  // Loop task only.
     bool memoryPressureLogged_ = false;  // Loop task only.
+    bool lowWaterLogged_ = false;
+    bool firstCommandLogged_ = false;
+    bool firstReplyConfirmed_ = false;
+    uint32_t firstReplyAt_ = 0;
 };
 
 }  // namespace pm

@@ -33,6 +33,13 @@ EVENTS = {
     20: ("ble_memory_pressure_heap", "free_bytes", "largest_free_block_bytes"),
     21: ("ble_memory_disconnected_pool", "free_blocks", "total_blocks"),
     22: ("ble_memory_disconnected_heap", "free_bytes", "largest_free_block_bytes"),
+    23: ("ble_first_write", "mtu", "flags"),
+    24: ("ble_write_rejected", "mtu", "flags"),
+    25: ("ble_first_reply", "mtu", "fragments"),
+    26: ("ble_first_reply_confirmed", "fragments", "elapsed_ms"),
+    27: ("ble_notify_low_water", "free_blocks", "total_blocks"),
+    28: ("ble_session_summary", "mtu", "ever_subscribed"),
+    29: ("ble_first_command", "bytes", "fragments"),
 }
 TERMINATION_CAUSES = {
     1: "security_rejected",
@@ -105,6 +112,14 @@ async def read_snapshot(call):
                 row["interval_ms"] = a * 1.25
                 row["peripheral_latency"] = b >> 16
                 row["supervision_timeout_ms"] = (b & 0xffff) * 10
+            elif code in (23, 24) and b >= 0:
+                row["rsp_subscribed"] = bool(b & 1)
+                row["state_subscribed"] = bool(b & 2)
+                row["secure"] = bool(b & 4)
+                row["encrypted"] = bool(b & 8)
+            elif code == 28 and b >= 0:
+                row["rsp_ever_subscribed"] = bool(b & 1)
+                row["state_ever_subscribed"] = bool(b & 2)
             if row.get("cause") in TERMINATION_CAUSES:
                 row["cause_name"] = TERMINATION_CAUSES[row["cause"]]
             rows.append(row)

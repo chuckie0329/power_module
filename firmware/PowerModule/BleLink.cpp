@@ -28,7 +28,8 @@ NotifyResult notifyWithResult(uint16_t connHandle, uint16_t attribute, const uin
 
 
 bool BleLink::begin(const char* name, const Message& info) {
-    packets_ = xQueueCreate(6, sizeof(Packet));
+    // A conservative MTU-23 get_info handshake takes up to nine fragments.
+    packets_ = xQueueCreate(10, sizeof(Packet));
     if (!packets_ || !NimBLEDevice::init(name)) return false;
     NimBLEDevice::setMTU(kFastBleMtu);
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
@@ -97,9 +98,12 @@ void BleLink::onConnect(NimBLEServer* server, NimBLEConnInfo& info) {
     }
     diagnostics_.append(millis(), DiagEvent::Connect, handle);
     secure_.store(false);
-    rspSubscribed_.store(false);
-    stateSubscribed_.store(false);
-    mtu_.store(23);
+    subscriptions_.select(handle);
+    subscribed_.store(subscriptions_.current());
+    sawWrite_.store(false);
+    writeRejectedLogged_ = false;
+    // ATT exchange may precede the delayed GAP CONNECT callback.
+    mtu_.store(effectiveMtu(info.getMTU()));
     handle_.store(handle);
     securityUntil_.store(millis() + kBleSecurityTimeoutMs);
     nextGeneration_ = (nextGeneration_ + 1) & (UINT32_MAX >> kReasonBits);
@@ -109,6 +113,10 @@ void BleLink::onConnect(NimBLEServer* server, NimBLEConnInfo& info) {
     portEXIT_CRITICAL(&bleQualityLock_);
     nextRssi_ = millis();
     generation_.store(nextGeneration_);
+    if (info.isEncrypted() && info.isAuthenticated() && info.isBonded()) {
+        onAuthenticationComplete(info);
+        return;
+    }
     int rc = 0;
     if (!NimBLEDevice::startSecurity(handle, &rc)) {
         diagnostics_.append(millis(), DiagEvent::SecurityStartFailed, handle, rc);
@@ -128,6 +136,7 @@ void BleLink::onDisconnect(NimBLEServer*, NimBLEConnInfo& info, int reason) {
         };
         summary.summarize(now, info.getConnInterval(), info.getConnLatency(), info.getConnTimeout(), log);
         summary.summarizeNotificationSources(log);
+        log(DiagEvent::BleSessionSummary, mtu_.load(), subscriptions_.ever());
         // NimBLE deletes its connection (including queued TX mbufs) before GAP_DISCONNECT.
         logMemory(now, DiagEvent::BleMemoryDisconnectedPool, DiagEvent::BleMemoryDisconnectedHeap);
     }
@@ -135,11 +144,14 @@ void BleLink::onDisconnect(NimBLEServer*, NimBLEConnInfo& info, int reason) {
     ESP_LOGI(kBleLog, "GAP disconnect handle=%u reason=%d",
              unsigned(info.getConnHandle()), reason);
     if (info.getConnHandle() == handle_.load()) clearConnection();
+    else subscriptions_.disconnected(info.getConnHandle());
 }
 
 void BleLink::clearConnection() {
     secure_.store(false);
     generation_.store(0);
+    subscriptions_.disconnected(handle_.load());
+    subscribed_.store(0);
     handle_.store(BLE_HS_CONN_HANDLE_NONE);
     closeRequest_.store(0);
 }
@@ -154,28 +166,47 @@ void BleLink::onAuthenticationComplete(NimBLEConnInfo& info) {
         requestDisconnect(session, CloseReason::SecurityRejected);
         return;
     }
+    mtu_.store(effectiveMtu(info.getMTU()));
+    stateOnlyAt_.store(millis() + kStateOnlyGraceMs);
     secure_.store(true);
 }
 
 void BleLink::onMTUChange(uint16_t mtu, NimBLEConnInfo& info) {
-    if (info.getConnHandle() == handle_.load()) mtu_.store(mtu);
+    if (info.getConnHandle() == handle_.load()) mtu_.store(effectiveMtu(mtu));
 }
 
 void BleLink::onSubscribe(NimBLECharacteristic* c, NimBLEConnInfo& info, uint16_t value) {
-    if (info.getConnHandle() != handle_.load()) return;
-    if (c == rsp_) rspSubscribed_.store(value & 2);
-    if (c == state_) stateSubscribed_.store(value & 1);
+    const auto handle = info.getConnHandle();
+    const auto tracked = handle_.load();
+    if (tracked != BLE_HS_CONN_HANDLE_NONE && tracked != handle) return;
+    if (c == rsp_) subscriptions_.update(handle, BleSubscriptions::kResponse, value & 2);
+    if (c == state_) subscriptions_.update(handle, BleSubscriptions::kState, value & 1);
+    if (handle == tracked) subscribed_.store(subscriptions_.current());
 }
 
 void BleLink::onWrite(NimBLECharacteristic* c, NimBLEConnInfo& info) {
     const auto session = generation();
-    if (!session || info.getConnHandle() != handle_.load() ||
-        !secure_.load() || !info.isEncrypted() || !rspSubscribed_.load()) return;
+    if (!session || info.getConnHandle() != handle_.load()) return;
+    const auto mtu = effectiveMtu(info.getMTU());
+    mtu_.store(mtu);
+    const bool secure = secure_.load();
+    const bool encrypted = info.isEncrypted();
+    const uint8_t flags = subscriptions_.current() | (secure ? 4 : 0) | (encrypted ? 8 : 0);
+    if (!sawWrite_.exchange(true)) diagnostics_.append(millis(), DiagEvent::BleFirstWrite, mtu, flags);
+    if (!secure || !encrypted || !(flags & BleSubscriptions::kResponse)) {
+        // Do not buffer a control command to execute later. The client can
+        // re-enable RSP and retry its read-only handshake in this session.
+        if (!writeRejectedLogged_) {
+            diagnostics_.append(millis(), DiagEvent::BleWriteRejected, mtu, flags);
+            writeRejectedLogged_ = true;
+        }
+        return;
+    }
     const auto value = c->getValue();
     Packet packet{};
     packet.generation = session;
     packet.receivedAt = millis();
-    packet.mtu = info.getMTU();
+    packet.mtu = mtu;
     if (value.size() <= sizeof(packet.bytes)) {
         packet.size = value.size();
         memcpy(packet.bytes, value.data(), packet.size);
@@ -301,6 +332,7 @@ void BleLink::tick(bool allowAdvertisingRecovery) {
         indicating_ = false;
         notifyBackoff_.reset();
         memoryBaselineLogged_ = memoryPressureLogged_ = false;
+        lowWaterLogged_ = firstCommandLogged_ = firstReplyConfirmed_ = false;
         lastGeneration_ = generation;
     }
     if (!generation) return;
@@ -312,11 +344,15 @@ void BleLink::tick(bool allowAdvertisingRecovery) {
 }
 
 Receive BleLink::receive(Message& line) {
-    if (!packets_) return Receive::Incomplete;
+    if (!packets_ || lastGeneration_ != generation()) return Receive::Incomplete;
     Packet packet;
     while (xQueueReceive(packets_, &packet, 0) == pdTRUE) {
         if (packet.generation != lastGeneration_ || packet.generation != generation()) continue;
         const auto result = incoming_.push(packet.bytes, packet.size, packet.mtu, packet.receivedAt, line);
+        if (result == Receive::Complete && !firstCommandLogged_) {
+            firstCommandLogged_ = true;
+            diagnostics_.append(millis(), DiagEvent::BleFirstCommand, line.size(), packet.bytes[5]);
+        }
         if (result != Receive::Incomplete) return result;
     }
     return incoming_.expire(millis()) ? Receive::Bad : Receive::Incomplete;
@@ -329,8 +365,12 @@ void BleLink::reply(Message message, uint32_t generation) {
 }
 
 bool BleLink::wantsState() const {
-    return generation() && secure_.load() && stateSubscribed_.load() && stateMessage_.empty()
-        && !notifyBackoff_.blocked(millis());
+    const auto now = millis();
+    const auto session = generation();
+    return session && session == lastGeneration_ && secure_.load()
+        && (subscribed_.load() & BleSubscriptions::kState)
+        && canStreamBle(firstReplyConfirmed_, sawWrite_.load(), now, stateOnlyAt_.load())
+        && stateMessage_.empty() && replies_.empty() && !notifyBackoff_.blocked(now);
 }
 
 uint16_t BleLink::minStreamMs() const {
@@ -383,7 +423,8 @@ void BleLink::logMemory(uint32_t now, DiagEvent pool, DiagEvent heap) {
 void BleLink::sendOne(uint32_t now, uint32_t generation) {
     const auto handle = handle_.load();
     if (handle == BLE_HS_CONN_HANDLE_NONE) return;
-    if (!stateMessage_.empty() && (due(now, stateUntil_) || !stateSubscribed_.load())) {
+    if (!stateMessage_.empty() && (due(now, stateUntil_) || !(subscribed_.load() & BleSubscriptions::kState)
+        || (!firstReplyConfirmed_ && sawWrite_.load()))) {
         stateMessage_.clear();
     }
     if (indicating_) {
@@ -396,6 +437,10 @@ void BleLink::sendOne(uint32_t now, uint32_t generation) {
         }
         indicating_ = false;
         if (advance(replyCursor_, replies_.front())) {
+            if (!firstReplyConfirmed_) {
+                diagnostics_.append(now, DiagEvent::BleFirstReplyConfirmed, replyCursor_.index, now - firstReplyAt_);
+                firstReplyConfirmed_ = true;
+            }
             replies_.pop();
             replyCursor_ = {};
         }
@@ -403,11 +448,16 @@ void BleLink::sendOne(uint32_t now, uint32_t generation) {
 
     uint8_t frame[kMaxGattValue];
     if (!replies_.empty()) {
-        if (!rspSubscribed_.load()) {
+        if (!(subscribed_.load() & BleSubscriptions::kResponse)) {
             requestDisconnect(generation, CloseReason::NotSubscribed);
             return;
         }
         const size_t size = fragment(replyCursor_, replies_.front(), frame);
+        if (!firstReplyConfirmed_ && replyCursor_.index == 0) {
+            firstReplyAt_ = now;
+            diagnostics_.append(now, DiagEvent::BleFirstReply,
+                                replyCursor_.stride + kFragmentHeader + 3, frame[5]);
+        }
         indicationStatus_.store(0);
         if (!rsp_->indicate(frame, size, handle)) {
             noteIndicationFailure(generation);
@@ -417,6 +467,16 @@ void BleLink::sendOne(uint32_t now, uint32_t generation) {
         indicating_ = true;
         indicateUntil_ = now + 1500;
     } else if (!stateMessage_.empty() && due(now, nextNotify_) && !notifyBackoff_.blocked(now)) {
+        const int freeBlocks = os_msys_num_free();
+        if (notifyBackoff_.shouldDefer(now, freeBlocks)) {
+            if (!lowWaterLogged_) {
+                lowWaterLogged_ = true;
+                diagnostics_.append(now, DiagEvent::BleNotifyLowWater, freeBlocks, os_msys_count());
+            }
+            stateMessage_.clear();
+            stateCursor_ = {};
+            return;
+        }
         if (!memoryBaselineLogged_) {
             memoryBaselineLogged_ = true;
             logMemory(now, DiagEvent::BleMemoryBaselinePool, DiagEvent::BleMemoryBaselineHeap);

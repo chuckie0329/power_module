@@ -67,6 +67,26 @@ int main(int argc, char** argv) {
     backoff.onMemoryPressure(now);
     backoff.reset();
     assert(!backoff.blocked(now));
+
+    now = UINT32_MAX - 50;
+    assert(!backoff.shouldDefer(now, 12));
+    assert(!backoff.shouldDefer(now, 7));  // Three for the fragment, four left for control.
+    assert(backoff.shouldDefer(now, 6));
+    assert(backoff.shouldDefer(now + 50, 2));  // Rechecking must not extend the cooldown.
+    assert(backoff.shouldDefer(now + 99, 12));
+    now += 100;
+    assert(!backoff.shouldDefer(now, 12));
+    // A partial frame must not reset backoff. The next fragment is checked again.
+    assert(backoff.shouldDefer(now + 10, 2));
+    assert(backoff.shouldDefer(now + 209, 12));
+    assert(!backoff.shouldDefer(now + 210, 7));
+    backoff.reset();  // Frame completed.
+    now += 220;
+    assert(backoff.shouldDefer(now, 0));
+    assert(backoff.blocked(now + 99) && !backoff.blocked(now + 100));
+    backoff.reset();  // A new connection can send immediately.
+    assert(!backoff.shouldDefer(now, 12));
+
     BleQuality quality;
     quality.begin(2);
     quality.sample(UINT32_MAX - 9, -80);
