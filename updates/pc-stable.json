@@ -2,11 +2,11 @@
   "schema": 1,
   "kind": "pc",
   "stable": {
-    "version": "1.4.2",
+    "version": "1.4.3",
     "target": "windows-x64",
-    "url": "https://github.com/chuckie0329/power_module/releases/download/pc-v1.4.2/PowerModule-PC.exe",
-    "sha256": "38bf56546c7ed66cc1b7d8c5b2f3b4e2f3f1d91d16ef3b70ce9f8d617bc71755",
-    "size": 39074942,
-    "notes": "修复升级后 BLE 已连接但窗口长时间无法操作的问题。升级确认后即可操作，旧文件在后台清理。手动断开再连接时会按原地址重新扫描。无需升级固件。"
+    "url": "https://github.com/chuckie0329/power_module/releases/download/pc-v1.4.3/PowerModule-PC.exe",
+    "sha256": "1c15d233562155a7e531e4d857ea5762f8f1e0635418dc33c9522991f93db570",
+    "size": 39079646,
+    "notes": "升级成功后自动清理临时文件，文件被占用时稍后重试。旧备份不再占用下一次升级目录。旧版若提示未完成升级，请退出后将 v1.4.3 手动安装到新目录。无需升级固件。"
   }
 }
