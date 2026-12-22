@@ -29,7 +29,7 @@ PowerModule 把这些物理动作变成可保存、可重跑的时序。它也�
 
 | 文件 | 用途 |
 | --- | --- |
-| [Windows 客户端 v1.4.4 · PowerModule-PC.exe](https://github.com/chuckie0329/power_module/releases/download/pc-v1.4.4/PowerModule-PC.exe) | Windows x64 便携版 |
+| [Windows 客户端 v1.4.5 · PowerModule-PC.exe](https://github.com/chuckie0329/power_module/releases/download/pc-v1.4.5/PowerModule-PC.exe) | Windows x64 便携版 |
 | [ESP32 固件 v1.2.9 · PowerModule-ESP32.bin](https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.9/PowerModule-ESP32.bin) | 通过客户端升级 |
 | [ESP32 固件 v1.2.9 · PowerModule-ESP32.hex](https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.9/PowerModule-ESP32.hex) | 通过 UART0 下载口烧录 |
 
