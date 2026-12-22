@@ -38,6 +38,7 @@ class PcSwitchWindowTests(unittest.TestCase):
         self.handoff = h.Handoff(self.folder, root / h.CANONICAL, 42, resume)
         self.exited = self.enterContext(patch.object(h, "_exited", return_value=False))
         self.close_handle = self.enterContext(patch.object(h, "_close"))
+        self.mcp_service = self.enterContext(patch("pc_client.mcp_control.LocalMcp"))
         with patch("pc_client.app.LinkWorker", SimulatedWorker), patch("pc_client.app.usb_ports", return_value=[]):
             self.window = Window()
         self.addCleanup(self.finish_window)
@@ -74,6 +75,7 @@ class PcSwitchWindowTests(unittest.TestCase):
         w = self.window
         self.timer.timeout.emit()
         self.assertTrue(w.pc_handoff)
+        self.mcp_service.assert_not_called()
         self.assertTrue(self.worker.suspend_auto_recovery)
         self.assertFalse(w.isEnabled())
         self.assertEqual(w.link_badge.text(), "升级确认中")
@@ -88,6 +90,7 @@ class PcSwitchWindowTests(unittest.TestCase):
         self.assertFalse(w.pc_handoff)
         self.assertFalse(self.worker.suspend_auto_recovery)
         self.assertTrue(w.isEnabled())
+        self.mcp_service.assert_called_once()
         self.assertEqual(w.link_badge.text(), "已连接")
         self.assertTrue(w.apply_output.isEnabled())
         self.assertTrue(w.relay[1].isEnabled())
@@ -115,6 +118,7 @@ class PcSwitchWindowTests(unittest.TestCase):
         self.assertTrue(self.worker.suspend_auto_recovery)
         self.worker.stop.assert_called_once_with()
         self.application.exit.assert_called_once_with(1)
+        self.mcp_service.assert_not_called()
         self.worker.submit.assert_called_once_with("pc-reconnect", self.worker.client.connect.return_value)
         self.worker.client.close.assert_not_called()
         self.worker.client.change.assert_not_called()

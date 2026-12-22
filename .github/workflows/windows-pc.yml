@@ -2,7 +2,7 @@ name: Windows PC client
 
 on:
   push:
-    branches: [main, ci/pc-v1.4.4, ship/pc-v1.4.4]
+    branches: [main, ci/pc-v1.4.5, ship/pc-v1.4.5]
   workflow_dispatch:
 
 permissions:
@@ -34,13 +34,13 @@ jobs:
         run: ./tools/smoke_pc_windows.ps1
       - name: Exercise self-update handoff on Windows
         run: ./tools/smoke_pc_upgrade_windows.ps1
-      - name: Validate the official v1.4.3 predecessor identity
+      - name: Validate the official v1.4.4 predecessor identity
         shell: pwsh
         run: |
           $old = Join-Path $env:RUNNER_TEMP 'PowerModule-PC.exe'
-          curl.exe -fsSL --retry 3 'https://github.com/chuckie0329/power_module/releases/download/pc-v1.4.3/PowerModule-PC.exe' -o $old
-          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -Algorithm SHA256 -LiteralPath $old).Hash.ToLowerInvariant() -ne '1c15d233562155a7e531e4d857ea5762f8f1e0635418dc33c9522991f93db570') { throw 'Invalid predecessor checksum' }
-          python -c "from pathlib import Path; import sys; from pc_client.pc_upgrade import _predecessor; assert _predecessor(Path(sys.argv[1]), '1.4.3', '1.4.4')" $old
+          curl.exe -fsSL --retry 3 'https://github.com/chuckie0329/power_module/releases/download/pc-v1.4.4/PowerModule-PC.exe' -o $old
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -Algorithm SHA256 -LiteralPath $old).Hash.ToLowerInvariant() -ne 'b146452d7f0cfd7d251194a4fadf2a83ec6d29f60ff23765c9a527f8c6658511') { throw 'Invalid predecessor checksum' }
+          python -c "from pathlib import Path; import sys; from pc_client.pc_upgrade import _predecessor; assert _predecessor(Path(sys.argv[1]), '1.4.4', '1.4.5')" $old
           if ($LASTEXITCODE -ne 0) { throw 'Invalid old client identity' }
       - name: Exercise the tagged v1.0.3 migration on Windows
         run: ./tools/smoke_legacy_upgrade_windows.ps1
@@ -48,6 +48,8 @@ jobs:
         run: ./tools/smoke_legacy_upgrade_windows.ps1 -PreviousVersion 1.4.2
       - name: Exercise versioned online upgrade from tagged v1.4.3 source
         run: ./tools/smoke_legacy_upgrade_windows.ps1 -PreviousVersion 1.4.3
+      - name: Exercise versioned online upgrade from tagged v1.4.4 source
+        run: ./tools/smoke_legacy_upgrade_windows.ps1 -PreviousVersion 1.4.4
       - name: Retain verified executable
         uses: actions/upload-artifact@v4
         with:
@@ -56,7 +58,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ship/pc-v1.4.4'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ship/pc-v1.4.5'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -76,19 +78,19 @@ jobs:
           set -euo pipefail
           version="$(python3 -c 'from pc_client.version import PC_VERSION; print(PC_VERSION)')"
           tag="pc-v$version"
-          test "$tag" = pc-v1.4.4
+          test "$tag" = pc-v1.4.5
           test "ship/$tag" = "$GITHUB_REF_NAME"
           test "$GITHUB_SHA" = "$(git ls-remote origin refs/heads/main | cut -f1)"
           (cd dist; sha256sum PowerModule-PC.exe > SHA256SUMS.txt)
           gh release create "$tag" dist/PowerModule-PC.exe dist/SHA256SUMS.txt \
             --target "$GITHUB_SHA" --latest=false --title "PowerModule PC v$version" \
-            --notes "修复开关误操作、过期设定和时序停止后误发命令。BLE 应答超时后先只读核验，重连后同步采样频率。改进中止升级后的清理、固件升级重连和曲线统计，CSV 改为后台保存。建议先升级客户端，再升级固件 v1.2.9。手动换目录时请一并保留 sequences 和 relay-names.json，并核对 K1、K2 接线。"
+            --notes "每次打开客户端都会自动启动本机 MCP，默认只读。手动开启硬件控制后不再限时，同一台设备断线重连后仍可控制。手动关闭授权或退出客户端后控制权失效。点击「清除曲线」立即清空主窗口和独立窗口的曲线与统计，不影响已导出的 CSV 和设备输出。无需升级固件。"
 
       - name: Verify public executable and checksum
         shell: bash
         run: |
           set -euo pipefail
-          base="https://github.com/$GITHUB_REPOSITORY/releases/download/pc-v1.4.4"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/pc-v1.4.5"
           mkdir -p verification
           curl -fsSL --retry 5 --retry-all-errors "$base/PowerModule-PC.exe" -o verification/PowerModule-PC.exe
           curl -fsSL --retry 5 --retry-all-errors "$base/SHA256SUMS.txt" -o verification/SHA256SUMS.txt

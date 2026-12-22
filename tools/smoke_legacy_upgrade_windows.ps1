@@ -1,4 +1,4 @@
-param([ValidateSet("1.0.3", "1.2.1", "1.3.0", "1.4.0", "1.4.1", "1.4.2", "1.4.3")][string]$PreviousVersion = "1.0.3")
+param([ValidateSet("1.0.3", "1.2.1", "1.3.0", "1.4.0", "1.4.1", "1.4.2", "1.4.3", "1.4.4")][string]$PreviousVersion = "1.0.3")
 $ErrorActionPreference = 'Stop'
 Set-Location (Resolve-Path (Join-Path $PSScriptRoot '..'))
 $successor = (Resolve-Path 'pc_client/build/PowerModule-PC.exe').Path
@@ -16,6 +16,7 @@ try {
         '1.4.1' = 'f6091bf59237c36f5259341697ce63907c57120f'
         '1.4.2' = '5ebdcbbc522af4ed2e6abe104e5222900ed55cde'
         '1.4.3' = 'f7708aa6eced56139a69d409ba14a37fdcc6f191'
+        '1.4.4' = '841112856345c68d4e5d4a110ff49b78120bff16'
     }[$PreviousVersion]
     git fetch --depth 1 origin "refs/tags/pc-v$PreviousVersion"
     if ($LASTEXITCODE -ne 0 -or (git rev-parse 'FETCH_HEAD^{commit}') -ne $oldCommit) {
@@ -98,7 +99,7 @@ raise SystemExit(app.main())
             while ([DateTime]::UtcNow -lt $deadline) {
                 # v1.4.3 introduced the versioned handoff. Do not count a
                 # transient file replacement before the new GUI acknowledges it.
-                if (($PreviousVersion -ne '1.4.3' -or -not (Test-Path -LiteralPath $transaction)) -and
+                if (([version]$PreviousVersion -lt [version]'1.4.3' -or -not (Test-Path -LiteralPath $transaction)) -and
                     (Test-Path -LiteralPath $canonical) -and
                     (Get-FileHash -Algorithm SHA256 -LiteralPath $canonical).Hash -eq $newHash) {
                     $found = $true

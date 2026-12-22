@@ -11,7 +11,6 @@ from pc_client.mcp_local import LocalMcp
 from pc_client.mcp_server import ToolError
 from pc_client.relay_sequence import RelayStep, output_profile, resolve_steps
 
-ARM_SECONDS = 600
 PREVIEW_SECONDS = 45
 MAX_PLANS = 32
 MAX_RUNS = 64
@@ -57,8 +56,10 @@ class McpControl(QObject):
         super().__init__(window)
         self.window = window
         self.server = None
+        self.closing_thread = None
         self.generation = None
-        self.arm_until = 0.0
+        # A grant belongs to this window only. Never persist it across launches.
+        self.authorized_device = None
         self.arm_key = None
         self.plans = OrderedDict()
         self.runs = OrderedDict()
@@ -81,13 +82,18 @@ class McpControl(QObject):
                 raise ToolError("Desktop response timed out; for execute, check get_run using the same preview_id.") from error
 
         self.server = LocalMcp(version, invoke, name=name)
+        self.closing_thread = None
         self.generation = generation
+        self.tick()
 
-    def shutdown(self):
-        self.revoke()
+    def shutdown(self, *, keep_authorization=False):
         if (server := self.server) is not None:
             self.generation = self.server = None
+            self.closing_thread = server.thread
             server.close()
+        if not keep_authorization:
+            self.authorized_device = None
+        self.invalidate()
 
     @Slot(object, object, str, dict)
     def _dispatch(self, generation, result, name, args):
@@ -101,27 +107,48 @@ class McpControl(QObject):
             result.set_exception(error)
 
     def arm(self):
-        client = self.window.worker.client
         key = self.ready_key()
-        if self.server is None or not client.ready:
+        if self.server is None or not key[3]:
             raise ToolError("MCP service/device is not ready.")
+        self.authorized_device = key[3]
         self.plans.clear()
         self.arm_key = key
-        self.arm_until = time.monotonic() + ARM_SECONDS
 
     def revoke(self):
-        self.arm_until = 0.0
+        self.authorized_device = None
+        self.invalidate()
+
+    def invalidate(self):
+        """Discard connection-bound actions without forgetting the user's device."""
         self.arm_key = None
         self.plans.clear()
         if self.active is not None:
             self.window.cancel_relay_sequence()
 
     def armed(self):
-        return self.arm_until > time.monotonic() and self.arm_key == connection_key(self.window.worker.client)
+        return self.arm_key is not None and self.arm_key == connection_key(self.window.worker.client)
 
     def tick(self):
-        if self.arm_key is not None and not self.armed():
-            self.revoke()
+        w = self.window
+        key = None
+        if (self.server is not None and self.authorized_device and not w.pc_handoff
+                and not w.exit_requested and not w.jobs.intersection(("disconnect", "固件升级"))
+                and self.connected() and not w.worker.client.updating):
+            current = connection_key(w.worker.client)
+            if current[3] == self.authorized_device == w.info.get("device_id"):
+                key = current
+        if self.arm_key != key:
+            self.invalidate()
+            self.arm_key = key
+
+    def connected(self):
+        w = self.window
+        client = w.worker.client
+        # The GUI's disconnect signal can lag transport teardown by several seconds.
+        return (bool(w.info) and not w.ble_recovering and client.ready
+                and client.link is not None and client.link is not client.lost_link
+                and not client.closing and not client.recovery_task
+                and client.info.get("device_id") == w.info.get("device_id"))
 
     def ready_key(self):
         w = self.window
@@ -131,8 +158,7 @@ class McpControl(QObject):
         if problem := w.relay_sequence_blocker():
             raise ToolError(problem)
         key = connection_key(client)
-        if (not client.ready or client.closing or client.updating or client.diagnosing or key[0] is None
-                or key[3] != w.info.get("device_id")):
+        if not self.connected() or client.updating or client.diagnosing:
             raise ToolError("Device connection has changed.")
         return key
 
@@ -140,11 +166,7 @@ class McpControl(QObject):
         w = self.window
         self.tick()
         client = w.worker.client
-        # The GUI's disconnect signal can lag transport teardown by several seconds.
-        connected = (bool(w.info) and not w.ble_recovering and client.ready
-                     and client.link is not None and client.link is not client.lost_link
-                     and not client.closing and not client.recovery_task
-                     and client.info.get("device_id") == w.info.get("device_id"))
+        connected = self.connected()
         fresh = (connected and time.monotonic() - min(w.last_receipt, client.state_received) < 6
                  and w.state.get("measured", {}).get("fresh") is True)
         return {"connected": connected, "fresh": fresh, "device_id": w.info.get("device_id") if connected else None,
@@ -200,7 +222,7 @@ class McpControl(QObject):
         if plan is None or plan.expires <= time.monotonic():
             raise ToolError("Preview missing or expired. Nothing started by this call.")
         if not self.armed():
-            raise ToolError("Enable temporary control in the desktop MCP menu, then preview again.")
+            raise ToolError("Enable hardware control for this device in the desktop MCP menu, then preview again.")
         if self.ready_key() != plan.connection or basis(w.state) != plan.state or w.relay_names != plan.config:
             self.plans.pop(plan_id, None)
             raise ToolError("Connection, bindings or applied settings changed. Preview again.")
@@ -222,13 +244,14 @@ class McpControl(QObject):
                                        "total_steps": len(plan.steps), "pending_action": None}
         while len(self.runs) > MAX_RUNS:
             self.runs.popitem(last=False)
-        deadline = self.arm_until
+        authorization = self.arm_key
 
         def guard(client, initial):
             # On the device loop: recheck the link and initial readback just before
             # the first action; retain protection/setpoint throughout the run.
             current = basis(client.latest)
-            return (time.monotonic() < deadline and connection_key(client) == plan.connection
+            # Revoking then re-enabling on the same link must not revive this run.
+            return (self.arm_key is authorization and connection_key(client) == plan.connection
                     and (current[1:3] == plan.state[1:3])
                     and (not initial or current == plan.state))
 

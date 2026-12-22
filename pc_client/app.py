@@ -19,7 +19,7 @@ from pc_client.diagnostics import ACTION as DIAGNOSTIC_ACTION, serialize as seri
 from pc_client.firmware_update import FirmwareImage, MIN_FIRMWARE_VERSION
 from pc_client.floating import ControlButton, FloatingPanel
 from pc_client.history import PowerHistory, normalize_measurements
-from pc_client.mcp_control import ARM_SECONDS, McpControl, connection_key
+from pc_client.mcp_control import McpControl, connection_key
 from pc_client.mcp_server import ToolError
 from pc_client.pc_upgrade import pending_handoff, run_upgrade_worker, smoke_handoff, smoke_startup
 from pc_client.relay_dialog import RelayNamesDialog, RelaySequenceDialog
@@ -254,6 +254,10 @@ class Window(QMainWindow):
         self.connect_target = None
         self.switch_done = None
         self.mcp = McpControl(self)
+        self.resume_mcp = False
+        self.mcp_restart = QTimer(self)
+        self.mcp_restart.setSingleShot(True)
+        self.mcp_restart.timeout.connect(lambda: self.start_mcp(automatic=True))
 
         page = QWidget()
         page.setObjectName("page")
@@ -361,26 +365,43 @@ class Window(QMainWindow):
         self.mcp_menu = QMenu(self)
         self.mcp_toggle = self.mcp_menu.addAction("启动本机 MCP", self.toggle_mcp)
         self.mcp_copy_config = self.mcp_menu.addAction("复制 Codex 配置", self.copy_mcp_config)
-        self.mcp_control = self.mcp_menu.addAction("临时允许硬件控制", self.toggle_mcp_control)
+        self.mcp_control = self.mcp_menu.addAction("开启硬件控制", self.toggle_mcp_control)
         self.mcp_button.setMenu(self.mcp_menu)
         details.addWidget(self.mcp_button)
         header.addLayout(details)
         return frame
 
-    def toggle_mcp(self):
-        if self.mcp.server is None:
-            if self.exit_requested or self.pc_handoff:
-                return
-            try:
-                self.mcp.start(PC_VERSION)
-            except OSError:
+    def start_mcp(self, *, automatic=False):
+        if self.exit_requested or self.pc_handoff or self.mcp.server is not None:
+            return
+        # LocalMcp.close() is asynchronous. Wait only for our own pipe to
+        # drain, without blocking Qt or retrying a different instance's pipe.
+        if self.mcp.closing_thread is not None and self.mcp.closing_thread.is_alive():
+            self.mcp_restart.start(50)
+            self.render_mcp()
+            return
+        try:
+            self.mcp.start(PC_VERSION)
+        except OSError:
+            self.render_mcp()
+            if not automatic or sys.platform == "win32":
                 self.announce("无法启动本机 MCP。请确认没有另一实例正在提供 MCP 服务。", True)
-                return
-            self.announce("本机 MCP 已启动（只读，无需令牌）。")
-        else:
-            self.mcp.shutdown()
-            self.announce("MCP 已关闭；不会自动关闭主输出或释放继电器。")
-        self.render()
+            return
+        if not automatic:
+            self.announce("本机 MCP 已启动。")
+        self.render_mcp()
+
+    def toggle_mcp(self):
+        if self.mcp_restart.isActive():
+            self.mcp_restart.stop()
+            self.render_mcp()
+            return
+        if self.mcp.server is None:
+            self.start_mcp()
+            return
+        self.mcp.shutdown(keep_authorization=True)
+        self.announce("本机 MCP 已停止。当前授权仅在本次运行中保留，退出客户端后失效。设备输出不变。")
+        self.render_mcp()
 
     def copy_mcp_config(self):
         if getattr(sys, "frozen", False):
@@ -394,7 +415,7 @@ class Window(QMainWindow):
         self.announce("Codex 配置已复制；替换原有 powermodule 配置后重启 Codex。")
 
     def toggle_mcp_control(self):
-        if self.mcp.arm_key is not None:
+        if self.mcp.authorized_device:
             self.revoke_mcp_control()
             return
         if self.mcp.server is None:
@@ -403,11 +424,11 @@ class Window(QMainWindow):
             original = self.mcp.ready_key()
             service = self.mcp.generation
             yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
-            explanation = (f"允许当前 Windows 用户下连接本机 MCP 的程序控制设备 {original[3]}，"
-                           f"最长 {ARM_SECONDS // 60} 分钟。\n\n"
+            explanation = (f"允许当前 Windows 用户下连接本机 MCP 的程序控制设备 {original[3]}？\n"
+                           "本次运行中重连同一设备会保留授权，手动关闭或退出客户端后失效。\n\n"
                            "它们可以按名称开关继电器、开关主输出或运行本地时序。"
                            "请先核对接线、输出设定和保护阈值。"
-                           "撤销、断连或超时只停止后续动作，不会自动关断。")
+                           "关闭授权或断连只停止后续动作，不会自动关断。")
             if QMessageBox.question(self, "允许本机 MCP 控制？", explanation, yes | no, no) != yes:
                 return
             if service is not self.mcp.generation or original != self.mcp.ready_key():
@@ -416,24 +437,31 @@ class Window(QMainWindow):
         except ToolError as problem:
             self.announce(str(problem), True)
         else:
-            self.announce("已临时允许 MCP 控制。可随时从 MCP 菜单或托盘撤销。")
+            self.announce("已开启此设备的 MCP 硬件控制。退出客户端后自动关闭，也可随时从 MCP 菜单或托盘关闭。")
         self.render()
 
     def revoke_mcp_control(self):
+        if self.mcp.server is None or not self.mcp.authorized_device:
+            return
         self.mcp.revoke()
-        self.announce("MCP 已恢复只读；不会自动关闭主输出或释放继电器。")
+        self.announce("已关闭 MCP 硬件控制。主输出和继电器保持当前状态。")
         self.render()
 
     def render_mcp(self):
         self.mcp.tick()
         live, armed = self.mcp.server is not None, self.mcp.armed()
-        self.mcp_button.setText("MCP 控制" if armed else "MCP 只读" if live else "MCP")
-        self.mcp_toggle.setText("停止本机 MCP" if live else "启动本机 MCP")
-        self.mcp_control.setText("立即撤销硬件控制" if armed else "临时允许硬件控制")
-        self.mcp_control.setEnabled(live and (armed or (bool(self.info) and not self.ble_recovering
-                                                       and not self.relay_sequence_blocker())))
+        device = self.mcp.authorized_device
+        mode = "控制" if armed else "待连接" if device and not self.info else "只读"
+        self.mcp_button.setText(f"MCP {mode}" if live else "MCP")
+        tip = f"已授权设备 {device}。其他设备只读。" if device else "尚未开启硬件控制。"
+        self.mcp_button.setToolTip(tip if live else "请在运行 MCP 服务的窗口管理硬件控制。")
+        self.mcp_toggle.setText("取消启动本机 MCP" if self.mcp_restart.isActive() else
+                                "停止本机 MCP" if live else "启动本机 MCP")
+        self.mcp_control.setText(f"关闭硬件控制（{device}）" if device else "开启硬件控制")
+        self.mcp_control.setEnabled(live and (bool(device) or (self.mcp.connected()
+                                                              and not self.relay_sequence_blocker())))
         if self.tray is not None:
-            self.tray_mcp_revoke.setEnabled(armed)
+            self.tray_mcp_revoke.setEnabled(live and bool(device))
 
     def show_floating(self):
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -449,7 +477,7 @@ class Window(QMainWindow):
             self.tray.setToolTip("直流电源控制台")
             self.tray_menu = QMenu(self)
             self.tray_menu.addAction("恢复主窗口", self.restore_main)
-            self.tray_mcp_revoke = self.tray_menu.addAction("撤销 MCP 硬件控制", self.revoke_mcp_control)
+            self.tray_mcp_revoke = self.tray_menu.addAction("关闭 MCP 硬件控制", self.revoke_mcp_control)
             self.tray.setContextMenu(self.tray_menu)
             self.tray.activated.connect(self.tray_activated)
         self.render()
@@ -734,7 +762,7 @@ class Window(QMainWindow):
         if getattr(self, "ble_recovering", False):
             self.launch("disconnect", self.worker.client.close())
         elif self.info:
-            self.mcp.revoke()
+            self.mcp.invalidate()
             self.cancel_relay_sequence()
             self.announce("正在断开…")
             self.launch("disconnect", self.worker.client.close())
@@ -777,7 +805,9 @@ class Window(QMainWindow):
         if problem := self.pc_upgrade_blocker():
             done(None, problem)
             return
-        self.mcp.shutdown()
+        self.resume_mcp = self.mcp.server is not None or self.mcp_restart.isActive()
+        self.mcp_restart.stop()
+        self.mcp.shutdown(keep_authorization=True)
         self.pc_handoff = True
         self.worker.suspend_auto_recovery = True
         self.setEnabled(False)
@@ -818,6 +848,9 @@ class Window(QMainWindow):
         self.pc_handoff = False
         self.worker.suspend_auto_recovery = False
         self.setEnabled(True)
+        if self.resume_mcp:
+            self.resume_mcp = False
+            self.start_mcp(automatic=True)
         if not error:
             self.update_sampling()
         self.render()
@@ -951,7 +984,7 @@ class Window(QMainWindow):
             return False
         if not still_connected():
             return False
-        self.mcp.revoke()
+        self.mcp.invalidate()
         self.update_cancel = Event()
         self.launch("固件升级", client.update_firmware(image, self.update_cancel.is_set, expected_link=link))
         self.show_update_progress(0, len(image.data), "transfer")
@@ -999,7 +1032,7 @@ class Window(QMainWindow):
     def ble_recovery_changed(self, active, message):
         self.ble_recovering = active
         if active:
-            self.mcp.revoke()
+            self.mcp.invalidate()
             self.cancel_relay_sequence()
         self.announce(message, not active and not self.info and "取消" not in message)
         if not active and self.info:
@@ -1008,10 +1041,10 @@ class Window(QMainWindow):
 
     @Slot(str)
     def disconnected(self, reason):
-        self.mcp.revoke()
-        self.cancel_relay_sequence()
         hold = retains_outputs(self.info)
         self.info, self.state = {}, {}
+        self.mcp.invalidate()
+        self.cancel_relay_sequence()
         self.edits.clear()
         if self.update_dialog is not None:
             self.update_dialog.set_firmware(None)
@@ -1935,6 +1968,7 @@ class Window(QMainWindow):
                 widget.setValue(value / 1000)
 
     def closeEvent(self, event):
+        self.mcp_restart.stop()
         self.mcp.shutdown()
         self.cancel_relay_sequence()
         if self.pc_handoff:
@@ -2011,6 +2045,8 @@ def start_pc_handoff(window, handoff, app):
             window.announce("客户端升级完成。")
         if not was_cleaning and window.info:
             window.update_sampling()
+        if not was_cleaning:
+            window.start_mcp(automatic=True)
 
     def ready(error):
         nonlocal acknowledged
@@ -2052,6 +2088,8 @@ def main():
         return app.exec()
     if handoff:
         start_pc_handoff(window, handoff, app)
+    else:
+        window.start_mcp(automatic=True)
     if len(sys.argv) == 3 and sys.argv[1] == "--release-smoke-test":
         from pathlib import Path
 
@@ -2062,8 +2100,8 @@ def main():
                 import bleak.backends.winrt.scanner
                 import subprocess
 
-                assert window.mcp.server is None
-                window.mcp.start(PC_VERSION)
+                # The shortcut smoke may be a second GUI. Test the automatic
+                # same-user endpoint without starting a second server here.
                 try:
                     methods = ["initialize", "notifications/initialized", "tools/list", "ping"]
                     messages = [{"jsonrpc": "2.0", "method": m} for m in methods]

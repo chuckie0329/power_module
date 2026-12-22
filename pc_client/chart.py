@@ -298,7 +298,7 @@ class HistoryPane(QWidget):
         controls.addWidget(self.save_button)
         self.clear_button = QPushButton("清除曲线")
         self.clear_button.setToolTip("清空当前曲线和统计，不影响输出或已导出的文件")
-        self.clear_button.clicked.connect(self.clear_data)
+        self.clear_button.clicked.connect(self.reset_history)
         controls.addWidget(self.clear_button)
         if not standalone:
             expand = QPushButton("独立窗口")
@@ -416,14 +416,6 @@ class HistoryPane(QWidget):
         self.minutes.setEnabled(True)
         self.resume_button.setEnabled(False)
         self.refresh()
-
-    def clear_data(self):
-        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
-        if QMessageBox.question(self, "清除输出曲线",
-                                "清空当前记录和统计？不会影响电源输出或已导出的 CSV。",
-                                yes | no, no) != yes:
-            return
-        self.reset_history()
 
     def reset_history(self):
         """Drop both panes' frozen frames when clearing or changing devices."""

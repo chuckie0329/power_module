@@ -1,6 +1,7 @@
 import asyncio
 from io import BytesIO
 import json
+from pathlib import Path
 import sys
 import uuid
 import tempfile
@@ -8,11 +9,12 @@ import time
 import unittest
 from threading import Event, Thread
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import QApplication, QMessageBox
 
-from pc_client.app import Window
+from pc_client.app import RELAY_SEQUENCE, Window, main
 from pc_client.connection import Client, DeviceError
 from pc_client.mcp_local import LocalMcp, encode, exchange, pipe_name, reply_to, stdio_loop
 from pc_client.mcp_server import ToolError, dispatch
@@ -114,11 +116,16 @@ class WindowMcpTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.settings_path = str(root / "settings.ini")
+        self.enterContext(patch("pc_client.app.QSettings", side_effect=self.settings))
+        self.enterContext(patch("pc_client.app.sequence_directory", return_value=root / "sequences"))
+        self.enterContext(patch("pc_client.app.usb_ports", return_value=[]))
+        self.transport = self.enterContext(patch("pc_client.mcp_control.LocalMcp"))
+        self.transport.return_value.thread.is_alive.return_value = False
         w = self.w = Window()
-        self.addCleanup(w.close)
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        w.sequence_store = SequenceStore(directory.name)
+        self.addCleanup(self.close_window)
+        w.sequence_store = SequenceStore(root / "sequences")
         w.relay_names = RelayNames(("RESET", "BOOT"), ("RESET", "BOOT"))
         w.relay_names_error = ""
         client = w.worker.client
@@ -127,25 +134,25 @@ class WindowMcpTests(unittest.TestCase):
         w.last_receipt = client.state_received = time.monotonic()
         client.link = object()
         client.ready = True
-        if sys.platform == "win32":
-            w.mcp.start("test", name=pipe_name() + "-test-" + uuid.uuid4().hex)
-        else:
-            # Exercise platform-independent GUI authorization without a Windows transport.
-            w.mcp.server = SimpleNamespace(close=lambda: None)
-        self.addCleanup(w.mcp.shutdown)
-
-        def restore_fake_link():
-            w.info = {}
-            w.jobs.clear()
-            client.link = None
-            client.ready = False
-        self.addCleanup(restore_fake_link)
+        w.start_mcp(automatic=True)
         self.calls = []
 
         def start(steps, *, guard=None):
             self.calls.append((steps, guard))
             return True
         w.start_relay_sequence = start
+
+    def close_window(self):
+        if self.w is not None:
+            w, self.w = self.w, None
+            w.info = {}
+            w.jobs.clear()
+            w.worker.client.link = None
+            w.worker.client.ready = False
+            self.assertTrue(w.close())
+
+    def settings(self, *_):
+        return QSettings(self.settings_path, QSettings.Format.IniFormat)
 
     def call(self, action, **kwargs):
         return self.w.mcp.call(action, kwargs)
@@ -158,6 +165,9 @@ class WindowMcpTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows named pipe")
     def test_pipe_request_runs_on_ui_and_reads_live_status(self):
+        self.w.mcp.shutdown()
+        with patch("pc_client.mcp_control.LocalMcp", LocalMcp):
+            self.w.mcp.start("test", name=pipe_name() + "-test-" + uuid.uuid4().hex)
         result = []
         def read():
             raw = encode(message("tools/call", {"name": "get_status"}))
@@ -172,6 +182,171 @@ class WindowMcpTests(unittest.TestCase):
         self.assertTrue(status["fresh"])
         self.assertFalse(status["control_enabled"])
         self.assertEqual(status["relay_bindings"]["K1"], "RESET")
+
+    def test_gui_starts_read_only_and_busy_pipe_does_not_block_startup(self):
+        w = self.w
+        w.mcp.shutdown()
+        with (patch("pc_client.app.QApplication") as application,
+              patch("pc_client.app.Window", return_value=w),
+              patch("pc_client.app.run_upgrade_worker", return_value=None),
+              patch("pc_client.app.pending_handoff", return_value=None)):
+            application.return_value.exec.return_value = 0
+            self.transport.side_effect = OSError("busy")
+            self.assertEqual(main(), 0)
+            self.assertIsNone(w.mcp.server)
+            self.transport.side_effect = None
+            self.assertEqual(main(), 0)
+        self.assertIsNotNone(w.mcp.server)
+        self.assertEqual(w.mcp_button.text(), "MCP 只读")
+        self.assertFalse(self.call("get_status")["control_enabled"])
+        self.assertFalse(self.calls)
+
+    def test_confirmation_is_memory_only_and_reopening_same_device_is_read_only(self):
+        w = self.w
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            w.mcp_control.trigger()
+        self.assertFalse(w.mcp.armed())
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            w.mcp_control.trigger()
+        self.assertTrue(w.mcp.armed())
+        self.assertFalse(self.settings().contains("mcp/control_device"))
+        original = w.info
+        self.close_window()
+        self.assertIsNone(w.mcp.authorized_device)
+        self.assertIsNone(w.mcp.server)
+
+        # A previous build's stored device ID must never grant control.
+        settings = self.settings()
+        settings.setValue("mcp/control_device", original["device_id"])
+        settings.sync()
+        other = Window()
+        try:
+            other.start_mcp(automatic=True)
+            self.assertIsNotNone(other.mcp.server)
+            self.assertFalse(other.mcp.status()["control_enabled"])
+            other.info = other.worker.client.info = original
+            other.worker.client.link = object()
+            other.worker.client.ready = True
+            other.state = other.worker.client.latest = sample()
+            other.last_receipt = other.worker.client.state_received = time.monotonic()
+            other.render_mcp()
+            self.assertEqual(other.mcp_button.text(), "MCP 只读")
+            self.assertFalse(other.mcp.status()["control_enabled"])
+            self.assertTrue(other.mcp_control.isEnabled())
+            preview = other.mcp.call("preview_output", {"enabled": True})
+            with self.assertRaises(ToolError):
+                other.mcp.call("execute", {"preview_id": preview["preview_id"]})
+        finally:
+            other.info = {}
+            other.worker.client.link = None
+            other.worker.client.ready = False
+            other.close()
+        self.assertFalse(self.calls)
+
+    def test_control_does_not_expire_but_previews_still_do(self):
+        self.arm()
+        pid = self.preview()
+        now = time.monotonic() + 3600
+        with patch("pc_client.mcp_control.time.monotonic", return_value=now):
+            self.w.last_receipt = self.w.worker.client.state_received = now
+            self.assertTrue(self.call("get_status")["control_enabled"])
+            with self.assertRaisesRegex(ToolError, "expired"):
+                self.call("execute", preview_id=pid)
+            self.call("execute", preview_id=self.preview())
+        self.assertEqual(len(self.calls), 1)
+
+    def test_reconnect_restores_only_authorized_device_and_never_old_preview(self):
+        w = self.w
+        self.arm()
+        pid = self.preview()
+        w.ble_recovery_changed(True, "reconnecting")
+        self.assertFalse(self.call("get_status")["control_enabled"])
+        self.assertTrue(w.mcp_control.isEnabled())
+        w.disconnected("")
+        w.worker.client.link = object()
+        w.ble_recovery_changed(False, "disconnected")
+        for device in ("other", "mock"):
+            w.info = w.worker.client.info = dict(direct_control=True, device_id=device)
+            w.state = w.worker.client.latest = sample()
+            self.assertEqual(self.call("get_status")["control_enabled"], device == "mock")
+            if device == "other":
+                with self.assertRaises(ToolError):
+                    self.call("execute", preview_id=self.preview())
+        with self.assertRaises(ToolError):
+            self.call("execute", preview_id=pid)
+        self.assertFalse(self.calls)
+        self.call("execute", preview_id=self.preview())
+        self.assertEqual(len(self.calls), 1)
+
+    def test_service_restart_and_cancelled_client_upgrade_keep_authorization(self):
+        w = self.w
+        self.arm()
+        pid = self.preview()
+        w.toggle_mcp()
+        self.assertIsNone(w.mcp.server)
+        self.assertFalse(w.mcp_control.isEnabled())
+        self.assertFalse(w.mcp.armed())
+        w.toggle_mcp()
+        self.assertTrue(w.mcp.armed())
+        with self.assertRaises(ToolError):
+            self.call("execute", preview_id=pid)
+        info, w.info = w.info, {}
+        w.prepare_pc_switch(Mock())
+        self.assertIsNone(w.mcp.server)
+        w.cancel_pc_switch(Mock())
+        self.assertIsNotNone(w.mcp.server)
+        w.info = info
+        self.assertTrue(self.call("get_status")["control_enabled"])
+        self.assertFalse(self.calls)
+
+    def test_rapid_service_restart_waits_only_for_own_pipe_and_can_be_cancelled(self):
+        w = self.w
+        self.arm()
+        thread = w.mcp.server.thread
+        thread.is_alive.return_value = True
+        w.toggle_mcp()
+        w.toggle_mcp()
+        self.assertTrue(w.mcp_restart.isActive())
+        self.assertIsNone(w.mcp.server)
+        w.toggle_mcp()
+        self.assertFalse(w.mcp_restart.isActive())
+        w.toggle_mcp()
+        thread.is_alive.return_value = False
+        w.mcp_restart.stop()
+        w.mcp_restart.timeout.emit()
+        self.assertTrue(w.mcp.armed())
+        self.assertEqual(self.transport.call_count, 2)
+
+    def test_manual_revoke_while_offline_stays_read_only_on_reconnect(self):
+        w = self.w
+        self.arm()
+        info = w.info
+        w.disconnected("")
+        self.assertTrue(w.mcp_control.isEnabled())
+        w.mcp_control.trigger()
+        w.info = info
+        w.worker.client.link = object()
+        w.state = w.worker.client.latest = sample()
+        self.assertFalse(self.call("get_status")["control_enabled"])
+        with self.assertRaises(ToolError):
+            self.call("execute", preview_id=self.preview())
+        self.assertFalse(self.calls)
+
+    def test_revoke_immediately_cancels_pending_writes_even_if_reauthorized(self):
+        w = self.w
+        self.arm()
+        self.call("execute", preview_id=self.preview())
+        guard = self.calls[0][1]
+        w.jobs.add(RELAY_SEQUENCE)
+        w.render_mcp()
+        self.assertTrue(guard(w.worker.client, True))
+        w.mcp_control.trigger()
+        self.assertTrue(w.relay_cancel.is_set())
+        self.assertFalse(guard(w.worker.client, False))
+        w.jobs.clear()
+        self.arm()
+        self.assertFalse(guard(w.worker.client, False))
+        self.assertTrue(w.mcp.armed())
 
     def test_read_only_and_duplicate_execute_is_one_shot(self):
         pid = self.preview()
@@ -203,7 +378,7 @@ class WindowMcpTests(unittest.TestCase):
         pid = self.preview()
         self.w.worker.client.relay_epoch += 1
         self.w.mcp.tick()
-        self.assertFalse(self.w.mcp.armed())
+        self.assertTrue(self.w.mcp.armed())
         with self.assertRaises(ToolError):
             self.call("execute", preview_id=pid)
         self.assertFalse(self.calls)

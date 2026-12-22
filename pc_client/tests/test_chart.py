@@ -42,7 +42,7 @@ class ChartTests(unittest.TestCase):
         return QPoint(round(bounds.left() + second / 60 * bounds.width()),
                       round(bounds.bottom() - height * bounds.height()))
 
-    def test_clear_resets_both_views_and_capture_continues(self):
+    def test_single_click_clears_both_views_without_prompt_and_capture_continues(self):
         self.pane.freeze()
         self.pane.select_range(self.origin + 5, self.origin + 10)
         self.pane.open_window()
@@ -50,13 +50,13 @@ class ChartTests(unittest.TestCase):
         other = dialog.findChild(HistoryPane)
         self.addCleanup(dialog.close)
         self.assertIsNotNone(other.snapshot)
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+        with patch.object(QMessageBox, "question") as prompt:
             other.clear_button.click()
-        self.assertTrue(self.history.points)
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
-            other.clear_button.click()
+            prompt.assert_not_called()
         self.assertFalse(self.history.points)
         for pane in (self.pane, other):
+            self.assertFalse(pane.chart.points)
+            self.assertEqual(pane.values["peak_watts"].text(), "— W")
             self.assertIsNone(pane.snapshot)
             self.assertIsNone(pane.selection)
             self.assertIsNone(pane.zoom_window)
@@ -65,9 +65,16 @@ class ChartTests(unittest.TestCase):
         self.history.record({"applied": {"enabled": True}, "uptime_ms": 1000,
                              "measured": {"fresh": True, "sampled_ms": 1000, "power_mW": 1000}},
                             time.monotonic())
-        self.pane.refresh()
         self.assertEqual(len(self.history.points), 1)
-        self.assertTrue(self.pane.clear_button.isEnabled())
+        for pane in (self.pane, other):
+            pane.refresh()
+            self.assertTrue(pane.clear_button.isEnabled())
+            self.assertEqual(pane.values["peak_watts"].text(), "1.00 W")
+        with patch.object(QMessageBox, "question") as prompt:
+            self.pane.clear_button.click()
+            prompt.assert_not_called()
+        self.assertFalse(self.history.points)
+        self.assertFalse(other.chart.points)
 
     def test_load_step_does_not_fill_between_curve_and_chord(self):
         chart = self.pane.chart
