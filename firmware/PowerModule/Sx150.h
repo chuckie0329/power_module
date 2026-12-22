@@ -75,6 +75,7 @@ public:
     SxError setCurrent(uint16_t ma);
     SxError setOn(bool on, bool urgent = false);
     unsigned failedAttempts() const { return failures_; }
+    bool requiresOff() const { return offRequired_; }
     uint8_t exceptionCode() const { return exception_; }
 
 private:
@@ -91,6 +92,7 @@ private:
     uint32_t gapUs_ = 5000;
     uint32_t lastActivityUs_ = 0;
     unsigned failures_ = 0;
+    bool offRequired_ = false;
     uint8_t exception_ = 0;
 };
 

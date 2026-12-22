@@ -1,18 +1,34 @@
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
 from pc_client.app import Window
-from pc_client.connection import usb_ports
+from pc_client.connection import SerialLink, usb_ports
+from pc_client.protocol import decode, encode
 
 
 def port(device, description, vid=None, pid=None):
     return SimpleNamespace(device=device, description=description, vid=vid, pid=pid)
+
+
+class UsbSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_open_invalidates_any_old_command_before_terminating_the_line(self):
+        stale = encode(dict(v=1, id=1, client_id=42, op="set_relay", args=dict(channel=1, enabled=True)))[:-1]
+        self.assertIsNotNone(decode(stale + b"\n"))
+        for baudrate in (921600, 115200):
+            with self.subTest(baudrate=baudrate), patch("pc_client.connection.serial.Serial") as serial:
+                serial.return_value.is_open = False
+                serial.return_value.write.side_effect = len
+                link = SerialLink("COM4", baudrate)
+                await link.open(Mock(), Mock())
+                await link.close()
+                serial.return_value.write.assert_called_once_with(b"\x00\n")
+                self.assertIsNone(decode(stale + serial.return_value.write.call_args.args[0]))
 
 
 class UsbPortTests(unittest.TestCase):

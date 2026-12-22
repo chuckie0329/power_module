@@ -1,13 +1,26 @@
 """Compact topmost controls; the main window still owns the device session."""
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget
+
+
+class ControlButton(QPushButton):
+    """Preserve the original press when a held pointer leaves and returns."""
+
+    def __init__(self, text, role=None):
+        super().__init__(text)
+        if role:
+            self.setProperty("role", role)
+
+    def mouseMoveEvent(self, event):
+        # Qt emits released/pressed again on crossing the button's edge.
+        # Keep its native down state and hit testing without replacing intent.
+        with QSignalBlocker(self):
+            super().mouseMoveEvent(event)
 
 
 class FloatingPanel(QWidget):
     restore_requested = Signal()
-    output_requested = Signal()
-    relay_requested = Signal(int)
 
     def __init__(self):
         # A top-level tool window has no separate Windows taskbar button.
@@ -63,14 +76,12 @@ class FloatingPanel(QWidget):
 
         controls = QHBoxLayout()
         controls.setSpacing(3)
-        self.output = QPushButton("输出 —")
-        self.output.clicked.connect(self.output_requested)
+        self.output = ControlButton("输出 —")
         controls.addWidget(self.output, 2)
         self.relays = {}
         for channel in (1, 2):
-            switch = QPushButton(f"K{channel} —")
+            switch = ControlButton(f"K{channel} —")
             switch.setAccessibleName(f"继电器 K{channel}")
-            switch.clicked.connect(lambda checked=False, ch=channel: self.relay_requested.emit(ch))
             controls.addWidget(switch, 1)
             self.relays[channel] = switch
         body.addLayout(controls)

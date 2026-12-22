@@ -20,7 +20,7 @@ class SimulatedWorker(LinkWorker):
     def __init__(self):
         # Retain the production Qt signals without starting a thread or radio.
         QObject.__init__(self)
-        self.client = Mock()
+        self.client = Mock(unanswered_ble_request=None)
         self.submit = Mock()
         self.stop = Mock()
 
@@ -134,6 +134,21 @@ class PcSwitchWindowTests(unittest.TestCase):
         self.worker.stop.assert_called_once_with()
         self.assertTrue(self.window.pc_cleanup)
         self.assertFalse((self.folder / "rejected").exists())
+        self.worker.client.change.assert_not_called()
+
+    def test_success_only_restores_supported_sampling_once_after_unlock(self):
+        self.info.update(stream_period=True, min_stream_period_ms=200, stream_period_ms=500)
+        self.connect_successor()
+        self.worker.client.set_sampling_period.assert_not_called()
+        h._mark(self.folder, "success")
+        self.timer.timeout.emit()
+        self.timer.timeout.emit()
+        self.worker.client.set_sampling_period.assert_called_once_with(200)
+        self.worker.finished.emit("采样频率", dict(self.info, stream_period_ms=200), "")
+        self.assertEqual(self.window.sampling.currentText(), "5 Hz")
+        self.assertEqual(self.window.period_ms, 200)
+        self.assertEqual(self.window.requested_period_ms, 50)
+        self.assertIn("5 Hz", self.window.message.text())
         self.worker.client.change.assert_not_called()
 
     def test_rollback_waits_for_reconnect_even_if_helper_has_exited(self):

@@ -4,15 +4,16 @@ from bisect import bisect_left, bisect_right
 from datetime import datetime
 from itertools import groupby
 from operator import attrgetter
+from threading import Thread
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QMessageBox,
     QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from pc_client.history import PowerHistory, save_csv
+from pc_client.history import HistoryWindow, PowerHistory, save_csv
 
 
 SERIES = (
@@ -224,13 +225,14 @@ class OutputChart(QWidget):
         if self._cached_plot is not None and self._cached_plot[0] == width:
             return self._cached_plot[1]
         plot = {}
+        rows = self.points.plot_points(width) if isinstance(self.points, HistoryWindow) else self.points
         for axis, spec in enumerate(SERIES):
             field, _, _, _, _, minimum_tick = spec
             if self.field is not None and self.field != field:
                 continue
             value = attrgetter(field)
             segments = []
-            for (_, missing), group in groupby(self.points, key=lambda p: (p.segment, value(p) is None)):
+            for (_, missing), group in groupby(rows, key=lambda p: (p.segment, value(p) is None)):
                 if not missing:
                     points = list(group)
                     if len(points) > 2 * width:
@@ -255,6 +257,18 @@ class OutputChart(QWidget):
         return plotted
 
 
+class _CsvExport(QObject):
+    done = Signal(str, int, float, str)
+
+    def write(self, filename, points, wall_offset):
+        try:
+            coverage = save_csv(filename, points, wall_offset)
+        except (OSError, ValueError, OverflowError) as error:
+            self.done.emit(filename, 0, 0.0, str(error))
+        else:
+            self.done.emit(filename, len(points), coverage, "")
+
+
 class HistoryPane(QWidget):
     history_cleared = Signal()
 
@@ -262,6 +276,7 @@ class HistoryPane(QWidget):
         super().__init__(parent)
         self.history = history
         self.dialog = None
+        self._export = None
         self._displayed_view = None
         self.snapshot = self.live_frame = self.selection = self.zoom_window = None
         layout = QVBoxLayout(self)
@@ -408,13 +423,17 @@ class HistoryPane(QWidget):
                                 "清空当前记录和统计？不会影响电源输出或已导出的 CSV。",
                                 yes | no, no) != yes:
             return
+        self.reset_history()
+
+    def reset_history(self):
+        """Drop both panes' frozen frames when clearing or changing devices."""
         self.history.clear()
         self.resume()
         self.history_cleared.emit()
 
     def refresh(self):
         latest = self.history.points[-1] if self.history.points else None
-        self.save_button.setEnabled(latest is not None)
+        self.save_button.setEnabled(latest is not None and self._export is None)
         self.clear_button.setEnabled(latest is not None)
         if self.snapshot is None:
             observed = self.history.window_end(time.monotonic())
@@ -474,6 +493,8 @@ class HistoryPane(QWidget):
         self.coverage.setText(coverage)
 
     def save_data(self):
+        if self._export is not None:
+            return
         points = tuple(self.history.points)
         if not points:
             return
@@ -487,12 +508,25 @@ class HistoryPane(QWidget):
         dialog.deleteLater()
         if filename is None:
             return
-        try:
-            save_csv(filename, points, wall_time_offset)
-        except OSError as error:
-            QMessageBox.critical(self, "保存失败", f"无法保存曲线数据。{error.strerror or error}")
-            return
-        QMessageBox.information(self, "数据已保存", f"已保存 {len(points)} 个样本。\n{filename}")
+        self.save_button.setEnabled(False)
+        self.save_button.setText("保存中…")
+        # The non-daemon thread owns only an immutable snapshot. It can finish
+        # the atomic replacement even if the chart dialog closes meanwhile.
+        self._export = _CsvExport()
+        self._export.done.connect(self._export_finished, Qt.ConnectionType.QueuedConnection)
+        Thread(target=self._export.write, args=(filename, points, wall_time_offset),
+               name="PowerModule CSV export", daemon=False).start()
+
+    @Slot(str, int, float, str)
+    def _export_finished(self, filename, count, coverage, error):
+        self._export = None
+        self.save_button.setText("保存数据")
+        self.save_button.setEnabled(bool(self.history.points))
+        if error:
+            QMessageBox.critical(self, "保存失败", f"无法保存曲线数据。{error}")
+        else:
+            QMessageBox.information(self, "数据已保存",
+                                    f"已保存 {count} 个样本，有效覆盖 {coverage:.1f} 秒。\n{filename}")
 
     def open_window(self):
         if self.dialog is not None:

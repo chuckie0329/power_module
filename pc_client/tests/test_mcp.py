@@ -8,7 +8,7 @@ import time
 import unittest
 from threading import Event, Thread
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from PySide6.QtWidgets import QApplication
 
@@ -239,6 +239,33 @@ class WindowMcpTests(unittest.TestCase):
             self.preview()
         self.w.info = {}
         self.assertFalse(self.call("get_status")["connected"])
+
+    def test_status_invalidated_before_gui_disconnect_notification(self):
+        client = self.w.worker.client
+        self.assertTrue(self.call("get_status")["fresh"])
+        for key, value in (("ready", False), ("link", None), ("closing", True),
+                           ("lost_link", client.link), ("recovery_task", object()),
+                           ("info", {"device_id": "replacement"})):
+            with self.subTest(key=key), patch.object(client, key, value):
+                status = self.call("get_status")
+                self.assertFalse(status["connected"])
+                self.assertFalse(status["fresh"])
+                self.assertFalse(status["control_enabled"])
+                self.assertEqual(status["state"], {})
+
+    def test_telemetry_can_be_fresh_while_controls_await_readback(self):
+        self.arm()
+        pid = self.preview()
+        self.w.worker.client.unanswered_ble_request = 12
+        status = self.call("get_status")
+        self.assertTrue(status["fresh"])
+        self.assertTrue(status["device_busy"])
+        with self.assertRaisesRegex(ToolError, "readback"):
+            self.call("execute", preview_id=pid)
+        self.assertFalse(self.calls)
+        off = self.call("preview_output", enabled=False)
+        self.call("execute", preview_id=off["preview_id"])
+        self.assertIs(self.calls[0][0][0].output, False)
 
 
 class WorkerGuardTests(unittest.IsolatedAsyncioTestCase):

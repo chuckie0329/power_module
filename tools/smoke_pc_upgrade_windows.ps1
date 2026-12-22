@@ -23,6 +23,10 @@ try {
     $sentinel = [Guid]::NewGuid().ToString()
     [System.IO.File]::WriteAllText($backup, $sentinel)
     $transaction = Join-Path $folder ".PowerModule-update-$version"
+    # The last cancelled attempt left only its abort flag. The same release
+    # must be able to start again without touching the unverified legacy backup.
+    New-Item -ItemType Directory -Path $transaction | Out-Null
+    New-Item -ItemType File -Path (Join-Path $transaction 'abort') | Out-Null
     $marker = Join-Path $folder 'result.txt'
 
     # Reuse the same installation and staged EXE for two upgrades and a rollback.

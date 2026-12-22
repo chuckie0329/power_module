@@ -77,8 +77,9 @@ class SerialLink:
 
     async def open(self, received, disconnected):
         self.port.open()
-        # End any incomplete line left on the device before the handshake.
-        await self.send(b"\n")
+        # A bare LF could commit an old control frame missing only its LF.
+        # NUL also invalidates that frame on firmware predating explicit discard.
+        await self.send(b"\x00\n")
         self.reader = asyncio.create_task(self.read(received, disconnected))
         await asyncio.sleep(0.15)
 
@@ -278,8 +279,11 @@ class BleLink:
             await self.client.stop_notify(RESPONSE)
             await self._subscribe(RESPONSE)
 
-    async def send(self, line):
+    async def send(self, line, *, before_write=None):
         async with self.lock:
+            # Revalidate after competing writes, before sending any fragment.
+            if before_write is not None:
+                before_write()
             self.number = (self.number + 1) & 0xFFFF
             mtu = min(self.command_mtu, self.client.mtu_size)
             for fragment in fragments(line, self.number, mtu):
@@ -296,8 +300,17 @@ class BleLink:
 BLE_RECOVERY_DELAYS = (1, 2, 4, 8)
 
 
+async def _refresh_ble_target(target, address):
+    found = await BleakScanner.find_device_by_address(address, timeout=3, service_uuids=[SERVICE])
+    if found is not None and found.address.lower() == address.lower():
+        return found
+    return target
+
+
 def _recovery_problem(error):
     # Never include a raw WinRT exception, device address or command bytes.
+    if isinstance(error, asyncio.CancelledError):
+        return "系统取消了本次蓝牙操作"
     if isinstance(error, DeviceError):
         return {
             "BAD_FRAGMENT": "命令分片不完整",
@@ -326,6 +339,7 @@ class Client:
         self.sequence = secrets.randbelow(1 << 28)
         self.pending = {}
         self.handshake_waiter = None
+        self.unanswered_ble_request = None
         self.heartbeat = None
         self.monitor = None
         self.time_received = 0.0
@@ -345,6 +359,7 @@ class Client:
         self.latest = {}
         self.info = {}
         self.state_received = 0.0
+        self.unanswered_ble_request = None
         self.client_id = secrets.randbits(32) or 1
         link = SerialLink(target) if mode == "usb" else BleLink(target)
         if mode == "ble" and allow_pairing and expected_device is None:
@@ -370,16 +385,9 @@ class Client:
                         link.stage = "核对设备身份"
                     raise DeviceError("OTA_DEVICE")
                 reply = await self._handshake_read(link, "get_state")
-                applied = reply.get("applied")
                 if self.link is not link or self.lost_link is link:
                     raise DeviceError("LINK_ERROR")
-                if not isinstance(applied, dict) or any(
-                        type(applied.get(k)) is not bool for k in ("enabled", "relay1", "relay2")):
-                    raise DeviceError("READBACK_MISMATCH")
-                measured = reply.get("measured")
-                if recovery and (not isinstance(measured, dict) or measured.get("fresh") is not True
-                                 or self.latest.get("measured", {}).get("fresh") is not True):
-                    raise DeviceError("SX_TIMEOUT")
+                self._check_readback(reply, require_fresh=recovery)
             self.info = info
             self.ready = True
             self.monitor = asyncio.create_task(self.monitor_link(link))
@@ -399,6 +407,16 @@ class Client:
         finally:
             if recovery:
                 self.recovery_stage = getattr(link, "stage", "建立蓝牙连接")
+
+    def _check_readback(self, reply, *, require_fresh):
+        applied = reply.get("applied")
+        if not isinstance(applied, dict) or any(
+                type(applied.get(k)) is not bool for k in ("enabled", "relay1", "relay2")):
+            raise DeviceError("READBACK_MISMATCH")
+        measured = reply.get("measured")
+        if require_fresh and (not isinstance(measured, dict) or measured.get("fresh") is not True
+                              or self.latest.get("measured", {}).get("fresh") is not True):
+            raise DeviceError("SX_TIMEOUT")
 
     async def identify(self, link):
         self.link = link
@@ -440,9 +458,13 @@ class Client:
             previous = self.latest.get("uptime_ms")
             if (previous is not None and 1000 < previous - uptime < 0x80000000
                     and self.link.name == "usb" and message["type"] == "state"):
-                self.info = {**self.info, "sx_model_raw": None}
+                self.info = {**self.info, "sx_model_raw": None, "sx_version_raw": None}
                 previous = None
                 self.relay_epoch += 1
+                if self.ready:
+                    # Invalidate the GUI's old conversion before the first
+                    # state of this boot, not at the next monitor tick.
+                    self.worker.info_updated.emit(self.info)
                 self.worker.notice.emit("设备已重新启动", "")
             # An older response can arrive after a newer snapshot over BLE.
             if previous is None or not ((uptime - previous) & 0x80000000):
@@ -477,10 +499,16 @@ class Client:
             request["expected_rev"] = expected
         return request
 
-    async def call(self, op, args=None, expected=None):
+    def _check_reply_channel(self, op):
+        if (self.unanswered_ble_request is not None
+                and op not in ("get_info", "get_state", "output_off", "all_off", "disconnect")):
+            raise DeviceError("BLE_CHECKING_REPLY")
+
+    async def call(self, op, args=None, expected=None, *, before_write=None):
         if (not self.link or self.lost_link is self.link
                 or (self.recovery_task and op not in ("get_info", "get_state"))):
             raise DeviceError("LINK_ERROR")
+        self._check_reply_channel(op)
         request = self.request(op, args, expected)
         link = self.link
         waiter = asyncio.get_running_loop().create_future()
@@ -489,10 +517,30 @@ class Client:
             self.handshake_waiter = waiter
         try:
             async with asyncio.timeout(link.timeout):
-                await link.send(encode(request))
+                if link.name == "ble":
+                    def check_write():
+                        if self.link is not link or self.lost_link is link:
+                            raise DeviceError("LINK_ERROR")
+                        self._check_reply_channel(op)
+                        if before_write is not None:
+                            before_write()
+
+                    await link.send(encode(request), before_write=check_write)
+                else:
+                    await link.send(encode(request))
                 reply = await waiter
-        except TimeoutError as error:
-            raise DeviceError("REPLY_TIMEOUT") from error
+        except (TimeoutError, asyncio.CancelledError, BleakError, OSError) as error:
+            if isinstance(error, asyncio.CancelledError) and asyncio.current_task().cancelling():
+                raise
+            if self.ready and self.link is link and link.name == "ble" and not self.updating:
+                # A live STATE subscription says nothing about RSP. Only a
+                # later, matched readback may release controls on this session.
+                self.unanswered_ble_request = request["id"]
+            if isinstance(error, TimeoutError):
+                raise DeviceError("REPLY_TIMEOUT") from error
+            if isinstance(error, asyncio.CancelledError):
+                raise DeviceError("LINK_ERROR") from error
+            raise
         finally:
             self.pending.pop(request["id"], None)
             if self.handshake_waiter is waiter:
@@ -504,6 +552,26 @@ class Client:
         if reply.get("ok") is not True:
             raise DeviceError(reply.get("fault", {}).get("code") or "COMMAND_FAILED")
         return reply
+
+    async def set_sampling_period(self, period):
+        """Set this link's subscription rate once and confirm the negotiated period."""
+        link, epoch = self.link, self.relay_epoch
+        if not self.ready or self.closing or not link:
+            raise DeviceError("LINK_ERROR")
+        await self.call("set_stream_period", {"period_ms": period})
+        if self.link is not link or self.relay_epoch != epoch or not self.ready or self.closing:
+            raise DeviceError("LINK_ERROR")
+        info = (await self.call("get_info")).get("data")
+        if self.link is not link or self.relay_epoch != epoch or not self.ready or self.closing:
+            raise DeviceError("LINK_ERROR")
+        if (not isinstance(info, dict) or info.get("device_id") != self.info.get("device_id")
+                or type(info.get("stream_period_ms")) is not int
+                or info["stream_period_ms"] not in (33, 50, 100, 200, 500, 1000, 2000, 2500)
+                or type(info.get("min_stream_period_ms", 1)) is not int
+                or not 0 < info.get("min_stream_period_ms", 1) <= info["stream_period_ms"]):
+            raise DeviceError("READBACK_MISMATCH")
+        self.info = {**self.info, **info}
+        return self.info
 
     async def keep_alive(self, link):
         try:
@@ -518,12 +586,13 @@ class Client:
         except Exception:
             self.lost(link, "设备心跳已中断")
 
-    async def change(self, operation, args, revision):
+    async def change(self, operation, args, revision, *, before_write=None):
         if not self.info.get("direct_control"):
             raise DeviceError("FIRMWARE_UPDATE")
-        return await self.call(operation, args, revision)
+        return await self.call(operation, args, revision, before_write=before_write)
 
-    async def run_relay_sequence(self, device, steps, cancelled, profile=None, expected_enabled=None, *, guard=None):
+    async def run_relay_sequence(self, device, steps, cancelled, profile=None, expected_enabled=None, *,
+                                 guard=None, initial_state=None):
         steps = validate_steps(steps)
         if any(step.named for step in steps):
             raise ValueError("继电器名称尚未解析为物理通道。")
@@ -531,8 +600,14 @@ class Client:
         done, pending = 0, None
         sent = False
         opens_output = any(step.output is True for step in steps)
+        # Only an acknowledged action may advance this snapshot. Never adopt
+        # a new revision from an unrelated notification just before enabling.
+        initial = self.latest if initial_state is None else initial_state
+        expected = dict(initial.get("applied", {}))
+        protection = dict(initial.get("protection", {}))
+        expected_rev = initial.get("state_rev")
 
-        def check(initial=False):
+        def check():
             if cancelled():
                 raise DeviceError("RELAY_STOPPED")
             if (link is None or self.link is not link or not self.ready or self.closing
@@ -548,32 +623,52 @@ class Client:
                                  or type(expected_enabled) is not bool
                                  or self.latest.get("applied", {}).get("enabled") is not expected_enabled):
                 raise DeviceError("RELAY_OUTPUT_CHANGED")
-            if guard is not None and not guard(self, initial or not sent):
+            if guard is not None and not guard(self, not sent):
                 raise DeviceError("MCP_CONTEXT_CHANGED")
+            if (self.latest.get("applied") != expected
+                    or self.latest.get("protection", {}) != protection
+                    or self.latest.get("state_rev") != expected_rev):
+                raise DeviceError("RELAY_STATE_CHANGED")
+
+        async def write(action, op, args, revision):
+            def begin():
+                nonlocal pending, sent
+                check()
+                pending, sent = action, True
+
+            if getattr(link, "name", None) == "ble":
+                return await self.change(op, args, revision, before_write=begin)
+            begin()  # Serial writes are synchronous.
+            return await self.change(op, args, revision)
+
+        def accept(reply, key, value, error):
+            nonlocal pending, expected_rev
+            expected[key] = value
+            if (reply.get("applied", {}).get(key) is not value or reply["applied"] != expected
+                    or reply.get("protection", {}) != protection
+                    or reply.get("measured", {}).get("fresh") is not True
+                    or self.link is not link or self.relay_epoch != epoch or not self.ready):
+                raise DeviceError(error)
+            expected_rev = reply.get("state_rev")
+            pending = None
+            check()
 
         async def set_output(enabled):
-            nonlocal pending, expected_enabled, sent
+            nonlocal expected_enabled
             check()
             args, revision = {}, None
             if enabled:
                 _, voltage, current = profile
-                revision = self.latest.get("state_rev")
+                revision = expected_rev
                 if type(revision) is not int or not 0 <= revision <= 0xFFFFFFFF:
                     raise DeviceError("RELAY_OUTPUT_CHANGED")
                 args = {"voltage_mV": voltage, "current_mA": current, "enabled": True}
-            pending = "output"
-            sent = True
-            reply = await self.change("set_output" if enabled else "output_off", args, revision)
-            if (reply.get("applied", {}).get("enabled") is not enabled
-                    or reply.get("measured", {}).get("fresh") is not True
-                    or (enabled and output_profile(reply) != profile)
-                    or self.link is not link or self.relay_epoch != epoch or not self.ready):
-                raise DeviceError("RELAY_OUTPUT_READBACK")
+            reply = await write("output", "set_output" if enabled else "output_off", args, revision)
             expected_enabled = enabled
-            pending = None
+            accept(reply, "enabled", enabled, "RELAY_OUTPUT_READBACK")
 
         try:
-            check(initial=True)
+            check()
             for index, step in enumerate(steps, 1):
                 check()
                 self.worker.relay_progress.emit(index, len(steps), step.wait_ms)
@@ -588,13 +683,8 @@ class Client:
                     if state is None:
                         continue
                     check()
-                    pending = channel
-                    sent = True
-                    reply = await self.change("set_relay", {"channel": channel, "enabled": state}, None)
-                    if (reply.get("applied", {}).get(f"relay{channel}") is not state
-                            or self.link is not link or self.relay_epoch != epoch or not self.ready):
-                        raise DeviceError("RELAY_READBACK")
-                    pending = None
+                    reply = await write(channel, "set_relay", {"channel": channel, "enabled": state}, None)
+                    accept(reply, f"relay{channel}", state, "RELAY_READBACK")
                 if step.output is True:
                     await set_output(True)
                 done = index
@@ -666,7 +756,9 @@ class Client:
         finally:
             self.diagnosing = False
 
-    async def update_firmware(self, image, cancelled):
+    async def update_firmware(self, image, cancelled, *, expected_link=None):
+        if expected_link is not None and self.link is not expected_link:
+            raise DeviceError("OTA_DEVICE")
         if not self.ready or self.updating or self.diagnosing:
             raise DeviceError("BUSY")
         link = self.link
@@ -733,48 +825,77 @@ class Client:
         await self.close(graceful=False)
         await asyncio.sleep(2)
         deadline = time.monotonic() + 80
-        while time.monotonic() < deadline:
-            if self.closing:
-                await asyncio.sleep(0.25)
-                continue
-            if not self.link:
+        address = target if isinstance(target, str) else getattr(target, "address", None)
+        attempts = 0
+        confirmed = False
+        try:
+            while (remaining := deadline - time.monotonic()) > 0:
+                if self.closing:
+                    await asyncio.sleep(0.25)
+                    continue
                 try:
-                    await self.connect(mode, target)
-                except (DeviceError, OSError, BleakError, TimeoutError):
-                    await asyncio.sleep(1)
-                    continue
-            if self.info.get("device_id") != device_id:
+                    async with asyncio.timeout(min(30, remaining)):
+                        if not self.link:
+                            attempts += 1
+                            if mode == "ble" and address and attempts % 2 == 0:
+                                target = await _refresh_ble_target(target, address)
+                            # Check identity and read back outputs before publishing this session.
+                            await self.connect(mode, target, expected_device=device_id)
+                        if self.info.get("device_id") != device_id:
+                            raise DeviceError("OTA_DEVICE")
+                        status = (await self.call("ota_info"))["data"]
+                        if status.get("slot") == slot and self.info.get("firmware") == version:
+                            await self.call("ota_confirm", {"slot": slot})
+                            confirmed = True
+                            return {"firmware": version, "slot": slot}
+                except DeviceError as error:
+                    if error.code == "OTA_DEVICE":
+                        raise
+                    if error.code in ("BUSY", "OTA_OUTPUT"):
+                        await asyncio.sleep(0.5)
+                        continue
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                except (OSError, BleakError, TimeoutError):
+                    pass
                 await self.close(graceful=False)
-                raise DeviceError("OTA_DEVICE")
-            try:
-                status = (await self.call("ota_info"))["data"]
-                if status.get("slot") == slot and self.info.get("firmware") == version:
-                    await self.call("ota_confirm", {"slot": slot})
-                    return {"firmware": version, "slot": slot}
-            except DeviceError as error:
-                if error.code in ("BUSY", "OTA_OUTPUT"):
-                    await asyncio.sleep(0.5)
-                    continue
-            except (OSError, BleakError):
-                pass
-            await self.close(graceful=False)
-            await asyncio.sleep(1)
-        raise DeviceError("OTA_BOOT")
+                await asyncio.sleep(1)
+            raise DeviceError("OTA_BOOT")
+        finally:
+            # A connected device may still be waiting to roll back.
+            if not confirmed:
+                await self.close(graceful=False)
 
     async def monitor_link(self, link):
         while self.ready and self.link is link:
             await asyncio.sleep(1)
             if self.updating or self.link is not link:
                 continue
-            if time.monotonic() - self.time_received > 6:
+            probe = self.unanswered_ble_request
+            if probe is not None or time.monotonic() - self.time_received > 6:
                 try:
-                    await self.call("get_state")
+                    # One bounded read, never a replay of the failed operation.
+                    # On failure use ordinary recovery, including new subscriptions.
+                    reply = await self.call("get_state")
+                    if self.link is not link or not self.ready:
+                        return
+                    if probe is not None:
+                        self._check_readback(reply, require_fresh=True)
+                        if probe == self.unanswered_ble_request:
+                            self.unanswered_ble_request = None
                 except Exception:
                     self.lost(link, "设备状态读取超时")
                     return
-            if self.info.get("sx_model_raw") is None and self.latest.get("measured", {}).get("fresh"):
+            if ((self.info.get("sx_model_raw") is None or self.info.get("sx_version_raw", 0) is None)
+                    and self.latest.get("measured", {}).get("fresh")):
                 try:
-                    self.info = (await self.call("get_info"))["data"]
+                    epoch = self.relay_epoch
+                    info = (await self.call("get_info"))["data"]
+                    if (self.link is not link or not self.ready or epoch != self.relay_epoch
+                            or info.get("device_id") != self.info.get("device_id")):
+                        continue
+                    self.info = info
                     self.worker.info_updated.emit(self.info)
                 except Exception:
                     pass
@@ -812,16 +933,15 @@ class Client:
                         # device on alternate retries, matching only its address.
                         if address and attempt % 2:
                             self.recovery_stage = "重新扫描原设备"
-                            found = await BleakScanner.find_device_by_address(
-                                address, timeout=3, service_uuids=[SERVICE])
-                            if found is not None:
-                                target = found
+                            target = await _refresh_ble_target(target, address)
                             self.recovery_stage = "建立蓝牙连接"
                         await self.connect("ble", target, expected_device=device, recovery=True)
-                except asyncio.CancelledError:
-                    problem = "已取消"
-                    raise
-                except (DeviceError, BleakError, OSError, TimeoutError) as error:
+                except (asyncio.CancelledError, DeviceError, BleakError, OSError, TimeoutError) as error:
+                    # WinRT may cancel an individual GATT operation without
+                    # the user cancelling the surrounding recovery task.
+                    if isinstance(error, asyncio.CancelledError) and asyncio.current_task().cancelling():
+                        problem = "已取消"
+                        raise
                     problem = _recovery_problem(error)
                     if isinstance(error, DeviceError) and error.code == "OTA_DEVICE":
                         report["outcome"] = "wrong_device"
@@ -882,7 +1002,10 @@ class Client:
                 await asyncio.shield(cleanup)
             except asyncio.CancelledError:
                 await asyncio.gather(cleanup, return_exceptions=True)
-                raise
+                if asyncio.current_task().cancelling():
+                    raise
+                if not reason:
+                    reason = "设备连接已失效"
             except Exception:
                 if not reason:
                     reason = "设备连接已失效"

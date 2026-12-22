@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QDialog
 from PySide6.QtCore import QSettings
 
 from pc_client.app import RELAY_SEQUENCE, Window
-from pc_client.connection import Client, DeviceError
+from pc_client.connection import BleLink, Client, DeviceError
 from pc_client.relay_dialog import RelayNamesDialog, RelaySequenceDialog
 from pc_client.relay_sequence import RelayNames, RelayStep, SequenceStore, load_sequence, resolve_steps, save_sequence, sequence_directory
 
@@ -114,6 +114,9 @@ class SequenceFiles(unittest.TestCase):
 
 class SequenceWorker(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.reset_device()
+
+    def reset_device(self):
         client = self.client = Client(SimpleNamespace(relay_progress=Mock()))
         client.link = object()
         client.ready = True
@@ -123,9 +126,9 @@ class SequenceWorker(unittest.IsolatedAsyncioTestCase):
         self.cancel = Event()
         client.change = AsyncMock(side_effect=self.reply)
 
-    @staticmethod
-    async def reply(op, args, rev):
-        return {"applied": {f"relay{args['channel']}": args["enabled"]}}
+    async def reply(self, op, args, rev):
+        self.client.latest["applied"][f"relay{args['channel']}"] = args["enabled"]
+        return self.client.latest
 
     async def run_steps(self, steps=STEPS, device="sim"):
         return await self.client.run_relay_sequence(device, steps, self.cancel.is_set)
@@ -268,6 +271,93 @@ class SequenceWorker(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(result["error"], "RELAY_OUTPUT_CHANGED")
             self.client.change.assert_not_awaited()
+
+    async def test_external_changes_during_wait_do_not_authorize_next_output(self):
+        for change in ("relay", "protection", "revision"):
+            with self.subTest(change=change):
+                self.reset_device()
+                self.live_output()
+                self.client.latest["protection"] = {"ocp_mA": 1500}
+                original = self.client.change.side_effect
+
+                def external_edit():
+                    state = self.client.latest
+                    if change == "relay":
+                        state["applied"]["relay1"] = False
+                    elif change == "protection":
+                        state["protection"]["ocp_mA"] = 1000
+                    else:
+                        state["state_rev"] += 2
+
+                async def apply(op, args, rev):
+                    reply = await original(op, args, rev)
+                    if op == "set_relay":
+                        asyncio.get_running_loop().call_soon(external_edit)
+                    return reply
+
+                self.client.change.side_effect = apply
+                result = await self.client.run_relay_sequence(
+                    "sim", (RelayStep(0, True, None, False), RelayStep(25, None, None, True)),
+                    self.cancel.is_set, (4, 5000, 1200), True)
+                self.assertEqual((result["done"], result["pending"], result["error"]),
+                                 (1, None, "RELAY_STATE_CHANGED"))
+                self.assertEqual([c.args[0] for c in self.client.change.await_args_list],
+                                 ["output_off", "set_relay"])
+
+    async def test_initial_readback_changed_before_worker_scheduled(self):
+        ui = {"applied": {"relay1": True, "relay2": False}}
+        result = await self.client.run_relay_sequence(
+            "sim", STEPS, self.cancel.is_set, initial_state=ui)
+        self.assertEqual(result["error"], "RELAY_STATE_CHANGED")
+        self.client.change.assert_not_awaited()
+
+    async def test_ble_rechecks_stop_session_and_authorization_after_lock(self):
+        for reason, error in (("cancel", "RELAY_STOPPED"), ("epoch", "LINK_ERROR"),
+                              ("guard", "MCP_CONTEXT_CHANGED"), ("relay", "RELAY_STATE_CHANGED"),
+                              ("timeout", "BLE_CHECKING_REPLY")):
+            with self.subTest(reason=reason):
+                self.reset_device()
+                c = self.client
+                del c.change  # Exercise the real Client.call and BleLink.send.
+                link = c.link = BleLink("test")
+                link.client = SimpleNamespace(mtu_size=247, write_gatt_char=AsyncMock())
+                authorized = True
+                async with link.lock:
+                    job = asyncio.create_task(c.run_relay_sequence(
+                        "sim", (RelayStep(0, True, None),), self.cancel.is_set,
+                        guard=lambda _, initial: authorized or not initial))
+                    await asyncio.sleep(0)
+                    self.assertEqual(len(c.pending), 1)
+                    if reason == "cancel":
+                        self.cancel.set()
+                    elif reason == "epoch":
+                        c.relay_epoch += 1
+                    elif reason == "guard":
+                        authorized = False
+                    elif reason == "relay":
+                        c.latest["applied"]["relay2"] = True
+                    else:
+                        c.unanswered_ble_request = 1
+                result = await asyncio.wait_for(job, 1)
+                self.assertEqual((result["error"], result["pending"]), (error, None))
+                link.client.write_gatt_char.assert_not_awaited()
+                self.assertFalse(c.pending)
+
+    async def test_ble_retains_uncertainty_if_first_fragment_has_left(self):
+        c = self.client
+        del c.change
+        link = c.link = BleLink("test")
+
+        async def first_write(*args, **kwargs):
+            self.cancel.set()
+            raise OSError("radio disconnected")
+
+        link.client = SimpleNamespace(mtu_size=23, write_gatt_char=AsyncMock(side_effect=first_write))
+        result = await self.run_steps()
+        self.assertEqual((result["done"], result["pending"]), (0, 1))
+        self.assertTrue(result["error"])
+        link.client.write_gatt_char.assert_awaited_once()
+        self.assertFalse(c.pending)
 
 
 class SequenceUi(unittest.TestCase):

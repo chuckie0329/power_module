@@ -121,7 +121,8 @@ private:
     uint16_t streamMs_[2] = {kDefaultStreamMs, kDefaultStreamMs};
     std::optional<Request> pending_;
     std::optional<Request> running_;
-    std::optional<Request> stopReply_;
+    // Each link may have an output_off in flight and then escalate to all_off.
+    std::array<std::optional<Request>, 4> stopReplies_;
     FirmwareUpdate update_;
     std::optional<UpdateRequest> updateRequest_;
     bool processingUpdate_ = false;

@@ -79,6 +79,7 @@ SxError Sx150::sample(SxSample& sample, bool urgent) {
     sample.version = version;
     sample.group = registers[kGroup];
     sample.sampledMs = millis();
+    if (urgent && !sample.on) offRequired_ = false;
     return SxError::Ok;
 }
 
@@ -151,6 +152,7 @@ SxError Sx150::writePair(uint16_t reg, uint16_t first, uint16_t second) {
 }
 
 SxError Sx150::exchange(uint8_t* frame, size_t size, uint16_t* values, bool urgent, bool retry) {
+    if (offRequired_ && !urgent) return SxError::Cancelled;
     const uint16_t crc = modbusCrc(frame, size - 2);
     frame[size - 2] = uint8_t(crc);
     frame[size - 1] = uint8_t(crc >> 8);
@@ -162,6 +164,12 @@ SxError Sx150::exchange(uint8_t* frame, size_t size, uint16_t* values, bool urge
         if (error == SxError::Ok || error == SxError::Exception) failures_ = 0;
         if (error != SxError::Timeout && error != SxError::BadFrame) return error;
         if (failures_ < 255) ++failures_;
+        // A retry or the acknowledgement of OFF must not erase the obligation
+        // to read back a confirmed OFF. Only the urgent path may keep trying.
+        if (failures_ >= 3) {
+            offRequired_ = true;
+            if (!urgent) return error;
+        }
         if (!urgent && !service_()) return SxError::Cancelled;
         if (!retry) return error;
         retry = false;

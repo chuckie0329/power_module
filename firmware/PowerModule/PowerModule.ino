@@ -151,7 +151,7 @@ bool serviceLinks() {
     for (unsigned n = 0; n < 128; ++n) {
         const int byte = Serial1.read();
         if (byte < 0) break;
-        const auto result = usbInput.push(char(byte), line);
+        const auto result = usbInput.push(char(byte), millis(), line);
         if (result == Receive::Complete) {
             if (!usbSeen) usbStream.scheduledAt = micros();
             usbSeen = true;

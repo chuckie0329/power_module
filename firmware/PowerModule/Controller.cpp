@@ -28,6 +28,9 @@ void Controller::bleChanged(uint32_t generation, uint16_t minPeriod) {
     bleGeneration_ = generation;
     update_.disconnected(Link::Ble, generation);
     if (pending_ && pending_->link == Link::Ble) pending_.reset();
+    for (auto& reply : stopReplies_) {
+        if (reply && reply->link == Link::Ble) reply.reset();
+    }
     clients_[linkIndex(Link::Ble)] = {};
     streamMs_[linkIndex(Link::Ble)] = kDefaultStreamMs;
 }
@@ -154,12 +157,14 @@ void Controller::receive(Link link, const Message& line) {
             else send(link, id, "ID_REUSED");
             return;
         }
-        for (const auto* inFlight : {&pending_, &running_, &stopReply_}) {
-            if (!*inFlight || (*inFlight)->link != link || (*inFlight)->generation != generation(link) ||
-                (*inFlight)->clientId != clientId || (*inFlight)->id != id) continue;
-            if ((*inFlight)->canonical != canonical) send(link, id, "ID_REUSED");
-            return;
-        }
+        const auto duplicate = [&](const std::optional<Request>& inFlight) {
+            if (!inFlight || inFlight->link != link || inFlight->generation != generation(link) ||
+                inFlight->clientId != clientId || inFlight->id != id) return false;
+            if (inFlight->canonical != canonical) send(link, id, "ID_REUSED");
+            return true;
+        };
+        if (duplicate(pending_) || duplicate(running_) ||
+            std::any_of(stopReplies_.begin(), stopReplies_.end(), duplicate)) return;
         if (id <= client.lastRequestId) {
             send(link, id, "OLD_ID");
             return;
@@ -269,16 +274,23 @@ void Controller::receive(Link link, const Message& line) {
         client = {};
         client.id = clientId;
     }
-    if (urgent ? stopReply_.has_value() : (pending_ || running_ || stopReply_ || stopPending_ || stopping_)) {
+    if (urgent) {
+        // Coalesce the physical stop, even if every response slot is in use.
+        requestStop(op != "output_off");
+        for (auto& slot : stopReplies_) {
+            if (slot) continue;
+            client.lastRequestId = id;
+            slot = std::move(request);
+            return;
+        }
+        send(link, id, "BUSY");
+        return;
+    }
+    if (pending_ || running_ || stopPending_ || stopping_) {
         send(link, id, "BUSY");
         return;
     }
     client.lastRequestId = id;
-    if (urgent) {
-        stopReply_ = std::move(request);
-        requestStop(op != "output_off");
-        return;
-    }
     pending_ = std::move(request);
 }
 
@@ -297,7 +309,7 @@ void Controller::diagnose(Link link, uint32_t id, bool read, JsonObjectConst arg
         return;
     }
     const uint32_t now = millis();
-    if ((lastDiagAt_ && now - *lastDiagAt_ < 100) || pending_ || running_ || stopReply_) {
+    if ((lastDiagAt_ && now - *lastDiagAt_ < 100) || pending_ || running_ || stopPending_ || stopping_) {
         respond("DIAG_BUSY");
         return;
     }
@@ -378,9 +390,10 @@ void Controller::processStop() {
     if (code) lastSxFault_ = code;
     stopping_ = false;
     abortRegular_ = false;
-    if (stopReply_) {
-        finish(*stopReply_, code);
-        stopReply_.reset();
+    for (auto& slot : stopReplies_) {
+        if (!slot) continue;
+        finish(*slot, code);
+        slot.reset();
     }
 }
 
@@ -473,6 +486,15 @@ const char* Controller::executeSet(const Request& request) {
 
     if (request.enabled) {
         if (const char* code = sxFailure(refreshProfile())) return writeFailure(code);
+        // A panel edit can change the protection profile or select a different
+        // group while we read its registers. Recheck both before the first write.
+        if (const char* code = sxFailure(refresh())) return writeFailure(code);
+        if (request.expectedRev != stateRev_ || sample_.group != group) {
+            if (sample_.on && (enableFault() || !allowedTarget(sample_.target))) {
+                return writeFailure("REV_CONFLICT");
+            }
+            return "REV_CONFLICT";
+        }
         if (const char* code = enableFault()) {
             return live ? writeFailure(code) : code;
         }
@@ -576,13 +598,30 @@ const char* Controller::changeTarget(Target target, bool live) {
     if (!live) {
         if (const char* code = sxFailure(sx_.setpoints(target))) return code;
     } else {
+        // A Modbus write echo alone is insufficient when the next increase
+        // would exceed the power limit with the old voltage or current.
+        const auto group = sample_.group;
+        const auto verifyReduction = [&](Target expected) -> const char* {
+            if (const char* code = sxFailure(refresh())) return code;
+            if (const char* code = enableFault()) return code;
+            if (!sample_.on || sample_.group != group || !sameTarget(sample_.target, expected)) {
+                return "READBACK_MISMATCH";
+            }
+            return nullptr;
+        };
         if (target.currentMa < old.currentMa) {
             if (const char* code = sxFailure(sx_.setCurrent(target.currentMa))) return code;
+            if (!allowedTarget({target.voltageMv, old.currentMa})) {
+                if (const char* code = verifyReduction({old.voltageMv, target.currentMa})) return code;
+            }
         }
         if (target.voltageMv != old.voltageMv) {
             if (const char* code = sxFailure(sx_.setVoltage(target.voltageMv))) return code;
         }
         if (target.currentMa > old.currentMa) {
+            if (!allowedTarget({old.voltageMv, target.currentMa})) {
+                if (const char* code = verifyReduction({target.voltageMv, old.currentMa})) return code;
+            }
             if (const char* code = sxFailure(sx_.setCurrent(target.currentMa))) return code;
         }
     }
@@ -734,9 +773,9 @@ const char* Controller::writeFailure(const char* code) {
 void Controller::tick() {
     const uint32_t now = millis();
     update_.tick(now);
-    if (sampleValid_ && !fresh()) {
+    if ((sampleValid_ && !fresh()) || (sx_.requiresOff() && !recoverOff_)) {
         invalidateSample();
-        if (!recoverOff_) requestStop(false);
+        if (!recoverOff_ && !stopPending_) requestStop(false);
     }
     if (stopPending_ || (recoverOff_ && due(now, recoverAt_))) {
         processStop();
@@ -761,7 +800,7 @@ void Controller::tick() {
         const uint32_t period = std::min(kPollMs, streamPeriod * 4 / 5);
         nextPoll_ = now + period;
         const SxError error = refresh();
-        if (sx_.failedAttempts() >= 3 && !recoverOff_) {
+        if (sx_.requiresOff() && !recoverOff_) {
             invalidateSample();
             requestStop(false);
         }

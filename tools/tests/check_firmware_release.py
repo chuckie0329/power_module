@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from pc_client import online_updates as updates
@@ -46,8 +47,8 @@ stable = dict(version=version, target="PowerModule-ESP32", protocol=1,
               url=updates.release_url("firmware", version),
               sha256=image.digest, size=len(image.data))
 update = updates.parse_catalog(dict(schema=1, kind="firmware", stable=stable), "firmware")
-target = Path(binary).with_name(update.filename)
-with patch.object(updates, "_open", return_value=io.BytesIO(image.data)):
+with TemporaryDirectory() as directory, patch.object(updates, "_open", return_value=io.BytesIO(image.data)):
+    target = Path(directory) / update.filename
     updates.download(update, target)
-assert FirmwareImage.load(target) == image
+    assert FirmwareImage.load(target) == image
 print(f"Firmware {image.version}: {len(image.data)} bytes, SHA-256 {image.digest}")

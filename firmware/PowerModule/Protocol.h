@@ -14,11 +14,14 @@ enum class Receive : uint8_t { Incomplete, Complete, Bad };
 
 class LineReader {
 public:
-    Receive push(char byte, Message& line);
+    Receive push(char byte, uint32_t now, Message& line);
 
 private:
+    enum class State { Collect, Discard, Overflow };
+    static constexpr uint32_t kIdleMs = 1000;
     Message bytes_;
-    bool overflow_ = false;
+    uint32_t lastByte_ = 0;
+    State state_ = State::Collect;
 };
 
 constexpr size_t kFragmentHeader = 8;
@@ -43,6 +46,7 @@ private:
     uint16_t stride_ = 0;
     uint8_t count_ = 0;
     uint8_t next_ = 0;
+    bool discarding_ = false;
 };
 
 const char* decode(const Message& line, JsonDocument& doc, Message& canonical);

@@ -1,4 +1,5 @@
 """Exercise the actual BLE framers and client without requiring a radio."""
+import asyncio
 import json
 from types import SimpleNamespace
 import unittest
@@ -180,3 +181,108 @@ class HandshakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("蓝牙服务", message)
         self.assertNotIn("private detail", message)
         self.assertFalse(gatt.requests)
+
+    async def test_live_state_cannot_clear_reply_timeout_but_matched_readback_can(self):
+        peer = self.factory.return_value = Peripheral("ok", "silent", "ok", "ok", "ok", "ok")
+        c = self.client
+        await c.connect("ble", "original")
+        c.info["sx_model_raw"] = 4008
+        with self.assertRaisesRegex(DeviceError, "REPLY_TIMEOUT"):
+            await c.change("set_relay", {"channel": 1, "enabled": True}, None)
+        stale_id = peer.requests[-1]["id"]
+        peer.reply(dict(v=1, type="reply", id=stale_id, ok=True), 247)
+        state = dict(v=1, type="state", uptime_ms=3, applied=dict(enabled=False, relay1=True, relay2=False),
+                     measured=dict(fresh=True))
+        for packet in fragments(encode(state), 7, 247):
+            peer.callbacks[STATE](None, packet)
+        self.worker.state.emit.assert_called_once()
+        for op in ("set_output", "set_relay", "set_stream_period"):
+            with self.assertRaisesRegex(DeviceError, "BLE_CHECKING_REPLY"):
+                await c.call(op)
+        # The safety paths must remain available even with an uncertain result.
+        await c.call("output_off")
+        await c.call("all_off")
+        self.assertEqual(c.unanswered_ble_request, stale_id)
+        async with asyncio.timeout(3):
+            while c.unanswered_ble_request is not None:
+                await asyncio.sleep(.01)
+        await c.call("set_stream_period", {"period_ms": 200})
+        self.assertEqual(peer.operations, [
+            "get_info", "set_relay", "output_off", "all_off", "get_state", "set_stream_period",
+        ])
+        self.worker.recovery.emit.assert_not_called()
+
+    async def test_failed_probe_reconnects_with_read_only_handshake_without_replaying(self):
+        peer, restored = Peripheral("ok", "silent", "silent"), Peripheral("ok", "ok")
+        self.factory.side_effect = [peer, restored]
+        c = self.client
+        await c.connect("ble", "original")
+        connected = asyncio.Event()
+        self.worker.connected.emit.side_effect = lambda *_: connected.set()
+        with patch("pc_client.connection.BLE_RECOVERY_DELAYS", (0,)):
+            with self.assertRaisesRegex(DeviceError, "REPLY_TIMEOUT"):
+                await c.change("set_output", {"enabled": True}, 1)
+            await asyncio.wait_for(connected.wait(), 3)
+        self.assertEqual(peer.operations, ["get_info", "set_output", "get_state"])
+        self.assertEqual(restored.operations, ["get_info", "get_state"])
+        self.assertEqual(restored.subscriptions, [RESPONSE, STATE])
+        self.assertTrue(c.ready)
+        self.assertIsNone(c.unanswered_ble_request)
+        self.assertEqual(c.last_ble_recovery[1]["outcome"], "success")
+
+    async def test_queued_command_rechecks_reply_health_after_send_lock(self):
+        peer = self.factory.return_value = Peripheral("ok", "silent")
+        c = self.client
+        await c.connect("ble", "original")
+        first = asyncio.create_task(c.call("set_relay"))
+        await asyncio.sleep(0)
+        async with c.link.lock:
+            c.link.timeout = 1
+            queued = asyncio.create_task(c.call("set_output"))
+            await asyncio.sleep(0)
+            self.assertEqual(len(c.pending), 2)
+            with self.assertRaisesRegex(DeviceError, "REPLY_TIMEOUT"):
+                await first
+        with self.assertRaisesRegex(DeviceError, "BLE_CHECKING_REPLY"):
+            await queued
+        self.assertEqual(peer.operations, ["get_info", "set_relay"])
+
+    async def test_winrt_cancel_does_not_cancel_recovery_task(self):
+        old, broken, healthy = Peripheral("ok"), Peripheral(), Peripheral("ok", "ok")
+        old.disconnect.side_effect = asyncio.CancelledError()
+        broken.connect.side_effect = asyncio.CancelledError()
+        self.factory.side_effect = [old, broken, healthy]
+        c = self.client
+        await c.connect("ble", "original")
+        with patch("pc_client.connection.BLE_RECOVERY_DELAYS", (0, 0)), patch(
+            "pc_client.connection.BleakScanner.find_device_by_address", return_value=None
+        ):
+            c.lost(c.link, "disconnected")
+            await c.recovery_task
+        report = c.last_ble_recovery[1]
+        self.assertEqual(report["outcome"], "success")
+        self.assertEqual(len(report["attempts"]), 2)
+        self.assertIn("系统取消", report["attempts"][0]["reason"])
+        self.assertEqual(healthy.operations, ["get_info", "get_state"])
+
+    async def test_user_cancel_during_connect_abandons_recovery(self):
+        started = asyncio.Event()
+
+        async def pending():
+            started.set()
+            await asyncio.Event().wait()
+
+        old, retry = Peripheral("ok"), Peripheral()
+        retry.connect.side_effect = pending
+        self.factory.side_effect = [old, retry]
+        c = self.client
+        await c.connect("ble", "original")
+        with patch("pc_client.connection.BLE_RECOVERY_DELAYS", (0, 0)):
+            c.lost(c.link, "disconnected")
+            await asyncio.wait_for(started.wait(), 1)
+            await c.close()
+        retry.disconnect.assert_awaited_once()
+        self.assertEqual(c.last_ble_recovery[1]["outcome"], "cancelled")
+        self.assertIsNone(c.link)
+        self.assertIsNone(c.recovery_task)
+        self.assertEqual(self.factory.call_count, 2)

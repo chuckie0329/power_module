@@ -78,19 +78,33 @@ struct LineInput {
 
 }  // namespace
 
-Receive LineReader::push(char byte, Message& line) {
+Receive LineReader::push(char byte, uint32_t now, Message& line) {
+    // A UART has no disconnect event. A NUL from a new client or a gap
+    // inside a line invalidates the entire frame, including its next LF.
+    if (byte == '\0' || (!bytes_.empty() && now - lastByte_ >= kIdleMs)) {
+        bytes_.clear();
+        state_ = State::Discard;
+    }
     if (byte == '\n') {
-        const bool bad = overflow_;
-        if (!bad) {
+        const auto state = state_;
+        state_ = State::Collect;
+        if (state == State::Collect && !bytes_.empty()) {
             bytes_ += byte;
             line.swap(bytes_);
+            bytes_.clear();
+            return Receive::Complete;
         }
-        bytes_.clear();
-        overflow_ = false;
-        return bad ? Receive::Bad : Receive::Complete;
+        return state == State::Overflow ? Receive::Bad : Receive::Incomplete;
     }
-    if (bytes_.size() == kMaxLine - 1) overflow_ = true;
-    if (!overflow_) bytes_ += byte;
+    if (state_ == State::Collect) {
+        if (bytes_.size() == kMaxLine - 1) {
+            bytes_.clear();
+            state_ = State::Overflow;
+        } else {
+            bytes_ += byte;
+            lastByte_ = now;
+        }
+    }
     return Receive::Incomplete;
 }
 
@@ -117,7 +131,9 @@ size_t writeFragment(const Message& message, uint16_t number, size_t stride, uin
 
 Receive FragmentReader::push(const uint8_t* bytes, size_t length, uint16_t mtu, uint32_t now,
                              Message& line) {
-    expire(now);
+    // With a packet already in hand, validate it as a new first fragment
+    // or report a single error for the expired message's trailing bytes.
+    if (next_ && due(now, deadline_)) reset();
     if (length <= kFragmentHeader || length > gattValueLimit(mtu) ||
         bytes[0] != kProtocol || bytes[1] != 0) return bad();
 
@@ -129,6 +145,7 @@ Receive FragmentReader::push(const uint8_t* bytes, size_t length, uint16_t mtu, 
     if (total < 2 || total > kMaxLine || !count || index >= count) return bad();
     if (index == 0) {
         if (next_ || payload > total || count != (total + payload - 1) / payload) return bad();
+        discarding_ = false;
         number_ = number;
         total_ = total;
         count_ = count;
@@ -150,7 +167,7 @@ Receive FragmentReader::push(const uint8_t* bytes, size_t length, uint16_t mtu, 
 
 bool FragmentReader::expire(uint32_t now) {
     if (!next_ || !due(now, deadline_)) return false;
-    reset();
+    bad();
     return true;
 }
 
@@ -158,10 +175,15 @@ void FragmentReader::reset() {
     bytes_.clear();
     next_ = 0;
     count_ = 0;
+    discarding_ = false;
 }
 
 Receive FragmentReader::bad() {
+    // A missing first fragment can leave dozens of orphaned writes. An
+    // error reply per write would fill the indication queue and drop BLE.
+    if (discarding_) return Receive::Incomplete;
     reset();
+    discarding_ = true;
     return Receive::Bad;
 }
 

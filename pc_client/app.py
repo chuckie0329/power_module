@@ -17,9 +17,9 @@ from pc_client.chart import HistoryPane
 from pc_client.connection import BleLink, LinkWorker, firmware_version, retains_outputs, usb_ports
 from pc_client.diagnostics import ACTION as DIAGNOSTIC_ACTION, serialize as serialize_diagnostics
 from pc_client.firmware_update import FirmwareImage, MIN_FIRMWARE_VERSION
-from pc_client.floating import FloatingPanel
+from pc_client.floating import ControlButton, FloatingPanel
 from pc_client.history import PowerHistory, normalize_measurements
-from pc_client.mcp_control import ARM_SECONDS, McpControl
+from pc_client.mcp_control import ARM_SECONDS, McpControl, connection_key
 from pc_client.mcp_server import ToolError
 from pc_client.pc_upgrade import pending_handoff, run_upgrade_worker, smoke_handoff, smoke_startup
 from pc_client.relay_dialog import RelayNamesDialog, RelaySequenceDialog
@@ -34,6 +34,7 @@ GROUP_SWITCH = "切换数据组"
 APPLY_PROTECTION = "应用保护阈值"
 RELAY_SEQUENCE = "时序控制"
 RELAY_NAMES_KEY = "relays/names_and_bindings"
+RELAY_NAMES_MIGRATED = "relays/local_bindings_used"
 CONTROL_RAIL_WIDTH = 224
 MAX_MEMORY_GROUP = 10  # SX150C firmware supports eleven slots, M0 through M10.
 MAX_OUTPUT_MW = 75000
@@ -56,7 +57,8 @@ ERRORS = {
     "OUTPUT_MUST_BE_OFF": "请关闭主输出后应用保护阈值。",
     "OCP_UNIT_UNKNOWN": "请先用面板上的 OCP 阈值校对单位。",
     "OCP_UNIT_MISMATCH": "面板输入值与设备读回不匹配，请核对当前组的 OCP 阈值。",
-    "REPLY_TIMEOUT": "等待设备应答超时。",
+    "REPLY_TIMEOUT": "等待设备应答超时。操作结果未知，请核对设备读回，勿重复发送。",
+    "BLE_CHECKING_REPLY": "正在核验蓝牙应答通道，请等待读回。",
     "BAD_FRAGMENT": "蓝牙命令分片未能正确重组，请重新扫描连接。",
     "REARM_REQUIRED": "新设定已写入，主输出已关闭。确认设定后可重新开启。",
     "BUSY": "设备正在处理上一条命令。",
@@ -67,6 +69,7 @@ ERRORS = {
     "MCP_CONTEXT_CHANGED": "MCP 连接、实机读回或授权状态已改变；未继续执行。",
     "RELAY_STOPPED": "已按请求停止。",
     "RELAY_NOT_READY": "设备状态不再满足运行条件。",
+    "RELAY_STATE_CHANGED": "继电器、输出或保护状态发生变化，请检查设备后重新运行。",
     "RELAY_OUTPUT_CHANGED": "主输出状态或设备设定有变化，未继续执行。",
     "RELAY_OUTPUT_READBACK": "未确认主输出达到目标状态。",
     "RELAY_READBACK": "继电器读回与目标状态不一致，或连接已变化。",
@@ -234,7 +237,7 @@ class Window(QMainWindow):
         self.last_device = None
         self.current_group = None
         self.output_requests_off = False
-        self.output_dirty = self.protection_dirty = self.opp_dirty = False
+        self.edits = {}
         self.floating = None
         self.tray = None
         self.hidden_chart_dialog = None
@@ -274,9 +277,9 @@ class Window(QMainWindow):
         self.sampling = QComboBox()
         self.sampling.setAccessibleName("采样频率")
         self.requested_period_ms = DEFAULT_SAMPLING_PERIOD_MS
+        self.period_ms = 500
         self.refresh_sampling_options()
         self.sampling.currentIndexChanged.connect(self.sampling_changed)
-        self.period_ms = 500
         self.history_pane = HistoryPane(self.history, sampling=self.sampling)
         chart_layout.addWidget(self.history_pane)
         columns.addWidget(chart_card, 1)
@@ -441,8 +444,7 @@ class Window(QMainWindow):
         if self.floating is None:
             self.floating = FloatingPanel()
             self.floating.restore_requested.connect(self.restore_main)
-            self.floating.output_requested.connect(self.toggle_floating_output)
-            self.floating.relay_requested.connect(self.toggle_floating_relay)
+            self.bind_switches(self.floating.output, self.floating.relays)
             self.tray = QSystemTrayIcon(self.windowIcon(), self)
             self.tray.setToolTip("直流电源控制台")
             self.tray_menu = QMenu(self)
@@ -479,15 +481,41 @@ class Window(QMainWindow):
             self.floating.hide()
             self.tray.hide()
 
-    def toggle_floating_output(self):
-        self.render()
-        if self.floating.output.isEnabled():
-            self.toggle_output()
+    def control_session(self):
+        client = self.worker.client
+        return self.info.get("device_id"), connection_key(client), client.ready, client.closing
 
-    def toggle_floating_relay(self, channel):
-        self.render()
-        if self.floating.relays[channel].isEnabled():
-            self.toggle_relay(channel)
+    def bind_control(self, widget, action, context):
+        # Both keyboard and mouse activation emit pressed before clicked. A
+        # readback in between must never reverse a switch or restart a run.
+        intent = None
+
+        def pressed():
+            nonlocal intent
+            intent = self.control_session(), context()
+
+        def clicked():
+            nonlocal intent
+            original, intent = intent, None
+            self.render()  # Refresh expiry and any lockout before dispatch.
+            if widget.isEnabled() and original == (self.control_session(), context()):
+                action()
+
+        widget.pressed.connect(pressed)
+        widget.clicked.connect(clicked)
+
+    def bind_switches(self, output, relays):
+        self.bind_control(output, self.toggle_output,
+                          lambda: "off" if self.output_requests_off else self.setting_snapshot())
+        for channel, widget in relays.items():
+            self.bind_control(widget, lambda k=channel: self.toggle_relay(k),
+                              lambda k=channel: (self.relay_names, self.state.get("state_rev"),
+                                                 self.state.get("applied", {}).get(f"relay{k}")))
+
+    def sequence_intent(self):
+        if RELAY_SEQUENCE in self.jobs:
+            return "stop", self.relay_cancel
+        return "run", self.relay_cancel, self.loaded_sequence, self.relay_names, self.setting_snapshot()
 
     def meters(self):
         row = QHBoxLayout()
@@ -563,14 +591,13 @@ class Window(QMainWindow):
         self.limit = spin(0, 8, 0.01, "A", 3)
         self.voltage.setValue(3.30)
         self.limit.setValue(2.000)
-        self.voltage.valueChanged.connect(self.mark_output)
-        self.limit.valueChanged.connect(self.mark_output)
         out.addLayout(self.fields(("电压", self.voltage), ("限流", self.limit)))
         self.setpoint = label("等待设定值读回", "muted")
         out.addWidget(self.setpoint)
         out_row = QHBoxLayout()
-        self.apply_output = button("应用设定", self.apply_setpoint)
-        self.output_switch = button("开启输出", self.toggle_output, "primary")
+        self.apply_output = ControlButton("应用设定")
+        self.bind_control(self.apply_output, self.apply_setpoint, self.setting_snapshot)
+        self.output_switch = ControlButton("开启输出", "primary")
         out_row.addWidget(self.apply_output, 1)
         out_row.addWidget(self.output_switch, 1)
         out.addLayout(out_row)
@@ -585,10 +612,11 @@ class Window(QMainWindow):
         self.ovp.setValue(42)
         self.ocp.setValue(8.2)
         self.opp.setValue(MAX_OUTPUT_MW / 1000)
-        self.ovp.valueChanged.connect(self.mark_protection)
-        self.ocp.valueChanged.connect(self.mark_protection)
-        self.opp.valueChanged.connect(self.mark_opp)
-        self.opp.lineEdit().textEdited.connect(self.mark_opp)
+        for field in (self.voltage, self.limit, self.ovp, self.ocp, self.opp):
+            # Keyboard tracking is disabled, so valueChanged alone would miss
+            # an in-progress edit when a state update arrives.
+            field.valueChanged.connect(lambda _, w=field: self.mark_edit(w))
+            field.lineEdit().textEdited.connect(lambda _, w=field: self.mark_edit(w))
         out.addLayout(self.fields(("过压", self.ovp), ("过流", self.ocp), ("过功率", self.opp)))
         for widget, name in ((self.ovp, "过压保护 OVP"), (self.ocp, "过流保护 OCP"), (self.opp, "过功率保护 OPP")):
             widget.setAccessibleName(name)
@@ -598,7 +626,8 @@ class Window(QMainWindow):
         self.protection_hint.setWordWrap(True)
         out.addWidget(self.protection_hint)
         self.match = button("校对 OCP", self.match_ocp)
-        self.apply_protection = button(APPLY_PROTECTION, self.set_protection)
+        self.apply_protection = ControlButton(APPLY_PROTECTION)
+        self.bind_control(self.apply_protection, self.set_protection, self.setting_snapshot)
         out.addWidget(self.apply_protection)
         out.addWidget(self.match)
         layout.addWidget(memory)
@@ -607,10 +636,8 @@ class Window(QMainWindow):
         relay_layout.setContentsMargins(11, 10, 11, 10)
         relays.setStyleSheet("QPushButton { padding: 1px 7px; }")
         relay_row = QHBoxLayout()
-        self.relay = {
-            i: button(f"K{i} · 状态未知", lambda _checked=False, channel=i: self.toggle_relay(channel))
-            for i in (1, 2)
-        }
+        self.relay = {i: ControlButton(f"K{i} · 状态未知") for i in (1, 2)}
+        self.bind_switches(self.output_switch, self.relay)
         for item in self.relay.values():
             relay_row.addWidget(item, 1)
         relay_layout.addLayout(relay_row)
@@ -627,7 +654,8 @@ class Window(QMainWindow):
         self.sequence_selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.sequence_selector.currentIndexChanged.connect(self.load_relay_sequence)
         seq_layout.addWidget(self.sequence_selector)
-        self.sequence_run = button("运行", self.run_or_stop_relay_sequence, "primary")
+        self.sequence_run = ControlButton("运行", "primary")
+        self.bind_control(self.sequence_run, self.run_or_stop_relay_sequence, self.sequence_intent)
         self.sequence_new = button("新建", lambda: self.edit_relay_sequence(False))
         self.sequence_edit = button("编辑", lambda: self.edit_relay_sequence(True))
         actions_row = QHBoxLayout()
@@ -790,6 +818,8 @@ class Window(QMainWindow):
         self.pc_handoff = False
         self.worker.suspend_auto_recovery = False
         self.setEnabled(True)
+        if not error:
+            self.update_sampling()
         self.render()
         done(error)
 
@@ -876,16 +906,30 @@ class Window(QMainWindow):
         self.announce(f"已导出 {len(snapshot['events'])} 条诊断记录{detail}。")
 
     def firmware_upgrade_allowed(self):
-        return bool(not self.pc_handoff and not self.jobs and firmware_version(self.info) >= MIN_FIRMWARE_VERSION)
+        return bool(not self.pc_handoff and not self.jobs and not self.ble_recovering
+                    and firmware_version(self.info) >= MIN_FIRMWARE_VERSION)
 
     def start_firmware_update(self, filename=None, verified=None):
-        if not self.firmware_upgrade_allowed():
+        client = self.worker.client
+        link = client.link
+        device, current = self.info.get("device_id"), self.info.get("firmware")
+        if not self.firmware_upgrade_allowed() or not device or link is None or not client.ready:
             self.announce("连接支持在线升级的设备后再安装固件。", True)
             return False
+
+        def still_connected():
+            # Both dialogs run a nested event loop. A reconnection to the
+            # same device is a new session and needs a new confirmation.
+            if (self.firmware_upgrade_allowed() and client.link is link and client.ready
+                    and (device, current) == (self.info.get("device_id"), self.info.get("firmware"))):
+                return True
+            self.announce("设备连接或状态已改变，请重新确认后再升级。", True)
+            return False
+
         if filename is None:
             filename, _ = QFileDialog.getOpenFileName(self, "选择升级固件", "", "PowerModule 固件 (*.bin)")
-        if not filename:
-            return
+        if not filename or not still_connected():
+            return False
         try:
             image = FirmwareImage.load(filename)
             if verified is not None and (image.digest, image.version, len(image.data)) != (
@@ -898,20 +942,18 @@ class Window(QMainWindow):
         except OSError:
             self.announce("无法读取选择的固件文件。", True)
             return
-        prompt = (f"为 {self.info['device_id']} 安装 v{image.version}。"
-                  f"当前版本为 v{self.info['firmware']}。\n"
+        prompt = (f"为 {device} 安装 v{image.version}。"
+                  f"当前版本为 v{current}。\n"
                   "请关闭主输出和两路继电器。升级校验完成后设备会重启。")
-        identity = self.info["device_id"], self.info["firmware"]
         yes = QMessageBox.StandardButton.Yes
         no = QMessageBox.StandardButton.No
         if QMessageBox.question(self, "安装固件", prompt, yes | no, no) != yes:
             return False
-        if not self.firmware_upgrade_allowed() or identity != (
-                self.info.get("device_id"), self.info.get("firmware")):
+        if not still_connected():
             return False
         self.mcp.revoke()
         self.update_cancel = Event()
-        self.launch("固件升级", self.worker.client.update_firmware(image, self.update_cancel.is_set))
+        self.launch("固件升级", client.update_firmware(image, self.update_cancel.is_set, expected_link=link))
         self.show_update_progress(0, len(image.data), "transfer")
         return True
 
@@ -934,7 +976,7 @@ class Window(QMainWindow):
     @Slot(object, object)
     def connected(self, info, state):
         if self.last_device and self.last_device != info["device_id"]:
-            self.history.clear()
+            self.history_pane.reset_history()
         self.last_device = info["device_id"]
         self.info = info
         if self.update_dialog is not None:
@@ -943,7 +985,7 @@ class Window(QMainWindow):
         self.refresh_sampling_options()
         self.refresh_opp_range()
         self.current_group = None
-        self.output_dirty = self.protection_dirty = self.opp_dirty = False
+        self.edits.clear()
         self.load_group_details()
         self.state_read(state, time.monotonic(), False)
         if self.pc_handoff:
@@ -960,6 +1002,8 @@ class Window(QMainWindow):
             self.mcp.revoke()
             self.cancel_relay_sequence()
         self.announce(message, not active and not self.info and "取消" not in message)
+        if not active and self.info:
+            self.update_sampling()
         self.render()
 
     @Slot(str)
@@ -968,6 +1012,7 @@ class Window(QMainWindow):
         self.cancel_relay_sequence()
         hold = retains_outputs(self.info)
         self.info, self.state = {}, {}
+        self.edits.clear()
         if self.update_dialog is not None:
             self.update_dialog.set_firmware(None)
         self.refresh_sampling_options()
@@ -996,10 +1041,10 @@ class Window(QMainWindow):
             for widget in (self.voltage, self.limit, self.ovp, self.ocp, self.opp):
                 if widget.hasFocus():
                     widget.clearFocus()
-            self.output_dirty = self.protection_dirty = self.opp_dirty = False
+            self.edits.clear()
             with QSignalBlocker(self.group_selector):
                 self.group_selector.setCurrentIndex(self.group_selector.findData(group))
-        self.history.record(self.state, when, streamed=streamed)
+        self.history.record(self.state, when, streamed=streamed, period_ms=self.period_ms)
         self.render()
 
     @Slot(object)
@@ -1008,7 +1053,8 @@ class Window(QMainWindow):
         self.period_ms = info.get("stream_period_ms", 500)
         self.refresh_sampling_options()
         self.refresh_opp_range()
-        self.update_sampling()
+        if info.get("sx_model_raw", 0) is not None:
+            self.update_sampling()
         self.render()
 
     def refresh_opp_range(self):
@@ -1025,23 +1071,30 @@ class Window(QMainWindow):
             minimum = max(minimum, 500)
         with QSignalBlocker(self.sampling):
             self.sampling.clear()
-            if self.kind == "ble" and minimum == 2500:
+            if self.kind == "ble" and (minimum == 2500 or (self.info and self.period_ms == 2500)):
                 self.sampling.addItem("0.4 Hz", 2500)
             for label, period in SAMPLING_PERIODS:
                 if period >= minimum:
                     self.sampling.addItem(label, period)
-            index = self.sampling.findData(self.requested_period_ms)
-            self.sampling.setCurrentIndex(index if index >= 0 else self.sampling.count() - 1)
+            # Use the confirmed rate while waiting for a requested change.
+            display = self.period_ms if self.info else self.requested_period_ms
+            self.sampling.setCurrentIndex(self.sampling.findData(display))
 
     def sampling_changed(self):
         self.requested_period_ms = self.sampling.currentData()
         self.update_sampling()
 
     def update_sampling(self):
-        period = self.sampling.currentData()
-        if (not self.pc_handoff and self.info.get("stream_period") and period is not None and period != self.period_ms
-                and not self.jobs & {"采样频率", "固件升级", RELAY_SEQUENCE}):
-            self.launch("采样频率", self.worker.client.call("set_stream_period", {"period_ms": period}))
+        if (self.pc_handoff or self.ble_recovering or self.exit_requested
+                or not self.info.get("stream_period") or not self.sampling.count()
+                or self.jobs & {"采样频率", "固件升级", "disconnect", RELAY_SEQUENCE}):
+            return
+        periods = [self.sampling.itemData(i) for i in range(self.sampling.count())]
+        period = min((p for p in periods if p >= self.requested_period_ms), default=max(periods))
+        if period != self.period_ms:
+            self.launch("采样频率", self.worker.client.set_sampling_period(period))
+        elif period != self.requested_period_ms:
+            self.announce(f"当前连接支持的采样频率为 {self.sampling.currentText()}。")
 
     @Slot(str, object, str)
     def finished(self, action, result, error):
@@ -1094,20 +1147,24 @@ class Window(QMainWindow):
                     self.target.addItem(name, device)
             self.announce("请选择 BLE 设备。" if result else "未找到共享本项目服务的 BLE 设备。")
         if action == "采样频率":
-            if error:
-                with QSignalBlocker(self.sampling):
-                    self.sampling.setCurrentIndex(self.sampling.findData(self.period_ms))
+            if not self.info or self.ble_recovering:
+                self.render()
+                return
+            if not error and result and result.get("device_id") == self.info.get("device_id"):
+                self.info = result
+                self.period_ms = result["stream_period_ms"]
             else:
-                self.period_ms = self.sampling.currentData()
+                error = error or "READBACK_MISMATCH"
+            self.refresh_sampling_options()
         if action == APPLY_PROTECTION:
             result = result or {}
             verified = result.get("verified", [])
             problem = error or result.get("error")
             if result.get("group") == self.current_group:
                 if "set_protection" in verified:
-                    self.protection_dirty = False
+                    self.clear_edits(self.ovp, self.ocp)
                 if "set_opp" in verified:
-                    self.opp_dirty = False
+                    self.clear_edits(self.opp)
             done = "、".join("OVP/OCP" if name == "set_protection" else "OPP" for name in verified)
             if problem:
                 prefix = f"{done} 已读回；其余未确认。" if done else "未确认保护阈值写入。"
@@ -1120,7 +1177,7 @@ class Window(QMainWindow):
             self.announce(error_text(error), error != "REARM_REQUIRED")
         elif action in ("应用设定", "开启输出", "关闭输出"):
             if action != "关闭输出":
-                self.output_dirty = False
+                self.clear_edits(self.voltage, self.limit)
             if action == "应用设定" and result["applied"]["enabled"] is True:
                 self.announce("设定已读回，主输出保持开启。")
             else:
@@ -1132,29 +1189,94 @@ class Window(QMainWindow):
             else:
                 self.announce("暂未确认切组结果，请核对设备读回。", True)
         elif action == "采样频率":
-            self.announce(f"采样频率设为 {self.sampling.currentText()}。")
+            rate = self.sampling.currentText() or f"{1000 / self.period_ms:g} Hz"
+            self.announce(f"采样频率已确认 {rate}。" if self.period_ms == self.requested_period_ms
+                          else f"当前连接未达到请求的采样频率，实际为 {rate}。")
         elif action not in ("scan", "connect", "disconnect"):
             self.announce(f"{action}已确认。")
         if error == "REARM_REQUIRED":
-            self.output_dirty = False
+            self.clear_edits(self.voltage, self.limit)
         self.render()
         if action == "disconnect" and self.exit_requested and not self.info:
             self.close()
 
-    def mark_output(self):
-        self.output_dirty = True
+    @property
+    def output_dirty(self):
+        return self.voltage in self.edits or self.limit in self.edits
 
-    def mark_protection(self):
-        self.protection_dirty = True
+    @property
+    def protection_dirty(self):
+        return self.ovp in self.edits or self.ocp in self.edits
 
-    def mark_opp(self):
-        self.opp_dirty = True
+    @property
+    def opp_dirty(self):
+        return self.opp in self.edits
+
+    def setting_snapshot(self):
+        applied = self.state.get("applied", {})
+        protection = self.state.get("protection", {})
+        values = {
+            "电压 (mV)": applied.get("voltage_mV"), "限流 (mA)": applied.get("current_mA"),
+            "OVP (mV)": protection.get("ovp_mV"), "OCP (mA)": protection.get("ocp_mA"),
+            "OPP (mW)": protection.get("opp_mW"), "OCP 步进 (mA)": protection.get("ocp_step_mA"),
+            "主输出": applied.get("enabled"),
+        }
+        return self.control_session(), applied.get("group"), self.state.get("state_rev"), values
+
+    def mark_edit(self, widget):
+        if widget not in self.edits:
+            self.edits[widget] = self.setting_snapshot()
+
+    def clear_edits(self, *widgets):
+        for widget in widgets:
+            if widget in self.edits and widget.hasFocus():
+                widget.interpretText()
+            self.edits.pop(widget, None)
+
+    def edits_current(self, *widgets):
+        current = self.setting_snapshot()
+        for widget in widgets:
+            original = self.edits.get(widget)
+            if original is not None and original != current:
+                old, new = original[-1], current[-1]
+                change = next((f"{key} 从 {old[key]} 变为 {value}" for key, value in new.items()
+                               if old[key] != value and type(old[key]) is int and type(value) is int),
+                              "设备状态已改变")
+                self.clear_edits(*widgets)
+                self.render()
+                self.announce(f"{change}。未发送设置，已刷新读回，请核对后重新输入。", True)
+                return False
+        return True
+
+    def field_value(self, widget, readback):
+        if widget not in self.edits:
+            return readback
+        widget.interpretText()
+        return round(widget.value() * 1000)
+
+    def checking_ble_reply(self):
+        return bool(self.info) and self.kind == "ble" and self.worker.client.unanswered_ble_request is not None
+
+    def settings_ready(self):
+        applied = self.state.get("applied", {})
+        return (self.info.get("direct_control") and not self.exit_requested and not self.pc_handoff
+                and not self.ble_recovering and not self.checking_ble_reply() and not self.jobs - {DIAGNOSTIC_ACTION}
+                and time.monotonic() - self.last_receipt < 6 and self.state.get("measured", {}).get("fresh") is True
+                and type(self.current_group) is int and applied.get("group") == self.current_group
+                and type(applied.get("enabled")) is bool and type(self.state.get("state_rev")) is int)
 
     def apply_setpoint(self):
         self.set_output(self.state.get("applied", {}).get("enabled") is True, apply_only=True)
 
     def set_output(self, enabled, apply_only=False):
-        v, i = round(self.voltage.value() * 1000), round(self.limit.value() * 1000)
+        if not self.settings_ready() or not self.edits_current(self.voltage, self.limit):
+            return
+        applied = self.state["applied"]
+        v = self.field_value(self.voltage, applied.get("voltage_mV"))
+        i = self.field_value(self.limit, applied.get("current_mA"))
+        if type(v) is not int or type(i) is not int:
+            self.announce("尚未读回有效的输出设定。", True)
+            return
         step = self.info.get("step", 10)
         if v % step or i % step:
             self.announce("电压和限流设定的步进分别为 0.01 V 和 0.01 A。", True)
@@ -1172,13 +1294,7 @@ class Window(QMainWindow):
             self.set_output(True)
 
     def group_switch_available(self):
-        measured = self.state.get("measured", {})
-        applied = self.state.get("applied", {})
-        return (not self.exit_requested and not self.pc_handoff and not self.jobs - {DIAGNOSTIC_ACTION}
-                and self.info.get("direct_control") and self.info.get("group_select")
-                and time.monotonic() - self.last_receipt < 6 and measured.get("fresh")
-                and type(applied.get("enabled")) is bool and type(self.state.get("state_rev")) is int
-                and type(self.current_group) is int and applied.get("group") == self.current_group
+        return (self.settings_ready() and self.info.get("group_select")
                 and 0 <= self.current_group <= MAX_MEMORY_GROUP)
 
     @Slot(int)
@@ -1259,17 +1375,14 @@ class Window(QMainWindow):
         applied = self.state.get("applied", {})
         revision = self.state.get("state_rev")
         group = self.current_group
-        if (not self.apply_protection.isEnabled() or not self.info.get("direct_control")
-                or self.exit_requested or self.pc_handoff or self.jobs - {DIAGNOSTIC_ACTION}
-                or time.monotonic() - self.last_receipt >= 6
-                or not self.state.get("measured", {}).get("fresh")
-                or type(group) is not int or applied.get("group") != group
-                or applied.get("enabled") is not False or type(revision) is not int):
+        if (not self.apply_protection.isEnabled() or not self.settings_ready()
+                or applied.get("enabled") is not False or not self.edits_current(self.ovp, self.ocp, self.opp)):
             return
         protection = self.state.get("protection", {})
         operations = []
         if self.protection_dirty:
-            args = {"ovp_mV": round(self.ovp.value() * 1000), "ocp_mA": round(self.ocp.value() * 1000)}
+            args = {"ovp_mV": self.field_value(self.ovp, protection.get("ovp_mV")),
+                    "ocp_mA": self.field_value(self.ocp, protection.get("ocp_mA"))}
             if any(protection.get(key) != value for key, value in args.items()):
                 step = protection.get("ocp_step_mA")
                 if not self.info.get("protection_write") or type(step) is not int or step <= 0:
@@ -1283,7 +1396,7 @@ class Window(QMainWindow):
                     return
                 operations.append(("set_protection", args))
         if self.opp_dirty:
-            power = round(self.opp.value() * 1000)
+            power = self.field_value(self.opp, protection.get("opp_mW"))
             if power != protection.get("opp_mW"):
                 if not self.info.get("opp_write") or protection.get("opp_mW") is None:
                     self.announce("当前设备未确认支持写入 OPP，未写入任何保护阈值。", True)
@@ -1293,7 +1406,7 @@ class Window(QMainWindow):
                     return
                 operations.append(("set_opp", {"opp_mW": power}))
         if not operations:
-            self.protection_dirty = self.opp_dirty = False
+            self.clear_edits(self.ovp, self.ocp, self.opp)
             self.announce("保护阈值没有改动。")
             self.render()
             return
@@ -1301,13 +1414,22 @@ class Window(QMainWindow):
         self.launch(APPLY_PROTECTION, self.worker.client.apply_protection(group, revision, operations))
 
     def match_ocp(self):
+        if (not self.settings_ready() or not self.info.get("protection_write")
+                or not self.state.get("protection") or self.state["protection"].get("ocp_step_mA")):
+            return
+        original = self.setting_snapshot()
         reading, ok = QInputDialog.getDouble(
             self, "校对过流保护",
             f"请输入 SX150C 面板 M{self.current_group} 的过流保护阈值（A）。",
             self.ocp.value(), 0.001, 8.2, 3,
         )
-        if ok:
-            self.change("OCP 单位", "match_ocp", {"ocp_mA": round(reading * 1000)}, revision=True)
+        if not ok:
+            return
+        if (not self.settings_ready() or not self.info.get("protection_write")
+                or not self.state.get("protection") or self.setting_snapshot() != original):
+            self.announce("校对期间设备、记忆组或设定已变化。未保存 OCP 单位，请重新校对。", True)
+            return
+        self.change("OCP 单位", "match_ocp", {"ocp_mA": round(reading * 1000)}, revision=True)
 
     @Slot()
     def edit_relay_names(self):
@@ -1315,8 +1437,8 @@ class Window(QMainWindow):
             return
         dialog = RelayNamesDialog(self.relay_names, self.save_relay_names, self,
                                   save_changes=self.save_relay_catalog)
-        if self.relay_names_error:
-            dialog.status.setText(self.relay_names_error)
+        if self.relay_names_error or self.relay_binding_notice:
+            dialog.status.setText(self.relay_names_error or self.relay_binding_notice)
         return dialog.renamed if dialog.exec() == QDialog.DialogCode.Accepted else {}
 
     @property
@@ -1324,28 +1446,53 @@ class Window(QMainWindow):
         return self.sequence_store.directory.parent / "relay-names.json"
 
     def load_relay_names(self):
+        self.relay_binding_notice = ""
+        self.relay_names_error = ""
         path = self.relay_names_path
         try:
             with path.open("rb") as source:
                 data = source.read(65537)
             if len(data) > 65536:
                 raise ValueError("配置文件过大")
-            return RelayNames.decode(data)
+            config = RelayNames.decode(data)
+            self.mark_relay_migration()
+            return config
         except FileNotFoundError:
             pass
         except (OSError, ValueError, RecursionError):
             self.relay_names_error = "无法读取程序目录的继电器名称配置。请检查 relay-names.json，不会自动回退到旧接线绑定。"
             return RelayNames()
-        legacy = self.group_settings.value(RELAY_NAMES_KEY, "")
-        if not legacy:
-            return RelayNames()
         try:
+            # A sequence copied without its catalog must never inherit wiring
+            # from a previous installation. Offer its names, unbound, instead.
+            names = {}
+            unchecked = False
+            for item in self.sequence_store.names():
+                try:
+                    steps = self.sequence_store.load(item)
+                except (OSError, ValueError, RecursionError):
+                    # Skip the bad file without restoring legacy wiring or
+                    # disabling unrelated physical-channel sequences.
+                    unchecked = True
+                    continue
+                names.update(dict.fromkeys(name for step in steps for name, _ in step.named))
+            if names or unchecked or self.group_settings.value(RELAY_NAMES_MIGRATED, False, type=bool):
+                self.relay_binding_notice = "当前目录缺少 relay-names.json，请核对实际接线，重新绑定 K1、K2 并保存。"
+                return RelayNames(tuple(names))
+            legacy = self.group_settings.value(RELAY_NAMES_KEY, "")
+            if not legacy:
+                return RelayNames()
             config = RelayNames.decode(legacy)
             self.write_relay_names(config)
             return config
         except (OSError, ValueError, TypeError, RecursionError):
-            self.relay_names_error = "无法迁移旧绑定：请确认程序目录可写，然后核对继电器接线。"
+            self.relay_names_error = "无法核对本地时序或迁移旧绑定。请检查时序和程序目录，重新核对继电器接线。"
             return RelayNames()
+
+    def mark_relay_migration(self):
+        if not self.group_settings.value(RELAY_NAMES_MIGRATED, False, type=bool):
+            self.group_settings.setValue(RELAY_NAMES_MIGRATED, True)
+            self.group_settings.sync()
 
     def write_relay_names(self, config):
         path = self.relay_names_path
@@ -1361,6 +1508,7 @@ class Window(QMainWindow):
             raise OSError("写入继电器名称配置失败。")
         if not file.commit():
             raise OSError("保存继电器名称配置失败。")
+        self.mark_relay_migration()
 
     def save_relay_names(self, config):
         if RELAY_SEQUENCE in self.jobs or self.exit_requested or self.pc_handoff:
@@ -1368,6 +1516,7 @@ class Window(QMainWindow):
         self.write_relay_names(config)
         self.relay_names = config
         self.relay_names_error = ""
+        self.relay_binding_notice = ""
         self.render()
 
     def save_relay_catalog(self, config, renamed):
@@ -1463,10 +1612,12 @@ class Window(QMainWindow):
         editable = not (running or self.exit_requested or self.pc_handoff)
         selected = self.sequence_selector.currentData() is not None
         self.sequence_selector.setEnabled(editable and self.sequence_selector.count() > 0)
+        self.relay_name_config.setText("核对接线并设置名称…" if self.relay_binding_notice else "设置名称…")
+        self.relay_name_config.setToolTip(self.relay_names_error or self.relay_binding_notice)
         self.relay_name_config.setEnabled(editable)
         self.sequence_new.setEnabled(editable)
         self.sequence_edit.setEnabled(editable and selected)
-        problem = self.relay_sequence_blocker()
+        problem = ERRORS["BLE_CHECKING_REPLY"] if self.checking_ble_reply() else self.relay_sequence_blocker()
         summary = ""
         if self.loaded_sequence:
             steps = self.loaded_sequence[1]
@@ -1538,7 +1689,7 @@ class Window(QMainWindow):
         self.sequence_status.setText("正在启动时序…")
         self.launch(RELAY_SEQUENCE, self.worker.client.run_relay_sequence(
             device, steps, self.relay_cancel.is_set, profile, applied_enabled,
-            guard=guard,
+            guard=guard, initial_state=self.state,
         ))
         return True
 
@@ -1597,7 +1748,8 @@ class Window(QMainWindow):
         applied = self.state.get("applied", {}) if active else {}
         fault = self.state.get("fault", {}).get("code") if active else None
         enabled = applied.get("enabled") if fresh else None
-        busy = bool(self.jobs - {DIAGNOSTIC_ACTION})
+        checking_reply = self.checking_ble_reply()
+        busy = checking_reply or bool(self.jobs - {DIAGNOSTIC_ACTION})
         link_pending = bool(self.jobs & {"scan", "connect", "disconnect", "固件升级"})
         link_pending = link_pending or self.pc_handoff
         self.transport.setEnabled(not connected and not link_pending and not self.ble_recovering)
@@ -1622,12 +1774,15 @@ class Window(QMainWindow):
         has_status = active and (not direct or (fresh and type(enabled) is bool))
         if self.pc_handoff:
             self.link_badge.setText("升级确认中" if connected else "客户端切换中")
+        elif checking_reply:
+            self.link_badge.setText("核验应答中")
         elif has_status:
             self.link_badge.setText("已连接" if direct else "只读连接")
         else:
             self.link_badge.setText("等待数据" if connected else "未连接")
-        self.link_badge.setToolTip(ERRORS["FIRMWARE_UPDATE"] if connected and not direct else "")
-        dynamic(self.link_badge, "tone", "warn" if self.pc_handoff or (connected and not has_status)
+        self.link_badge.setToolTip(ERRORS["BLE_CHECKING_REPLY"] if checking_reply else
+                                   ERRORS["FIRMWARE_UPDATE"] if connected and not direct else "")
+        dynamic(self.link_badge, "tone", "warn" if self.pc_handoff or checking_reply or (connected and not has_status)
                 else "ok" if has_status else "")
         mode = self.state.get("mode")
         state_text = "主输出开启" if enabled else "主输出关闭" if enabled is False else "主输出状态未知"
@@ -1645,9 +1800,8 @@ class Window(QMainWindow):
         self.device_line.setText(sdk)
 
         v, i = (applied.get(key) for key in ("voltage_mV", "current_mA"))
-        if not self.output_dirty and v is not None and i is not None:
-            self.load_value(self.voltage, v)
-            self.load_value(self.limit, i)
+        self.load_value(self.voltage, v)
+        self.load_value(self.limit, i)
         self.setpoint.setText(f"读回 {v / 1000:.2f} V  /  {i / 1000:.3f} A" if fresh and v is not None and i is not None
                               else "等待设定值读回")
         group_index = self.group_selector.findData(self.current_group) if fresh and self.current_group is not None else -1
@@ -1674,7 +1828,7 @@ class Window(QMainWindow):
         self.voltage.setEnabled(settable)
         self.limit.setEnabled(settable)
         self.apply_output.setEnabled(settable)
-        self.output_requests_off = direct and (enabled is not False or "开启输出" in self.jobs)
+        self.output_requests_off = direct and (checking_reply or enabled is not False or "开启输出" in self.jobs)
         self.output_switch.setText("关闭输出" if self.output_requests_off else "开启输出")
         dynamic(self.output_switch, "role", "stop" if self.output_requests_off else "primary")
         self.output_switch.setEnabled(
@@ -1748,13 +1902,11 @@ class Window(QMainWindow):
         if step and self.ocp.singleStep() != step / 1000:
             # Reapplying the step discards text that is still being edited.
             self.ocp.setSingleStep(step / 1000)
-        if not self.protection_dirty:
-            self.load_value(self.ovp, v)
-            self.load_value(self.ocp, i)
+        self.load_value(self.ovp, v)
+        self.load_value(self.ocp, i)
         maximum_watts = self.opp.maximum()
         valid_opp = power is not None and 100 <= power <= round(maximum_watts * 1000)
-        if not self.opp_dirty:
-            self.load_value(self.opp, power if valid_opp else MAX_OUTPUT_MW)
+        self.load_value(self.opp, power if valid_opp else MAX_OUTPUT_MW)
         self.opp.setToolTip(f"可设置 0.1～{maximum_watts:.1f} W。当前阈值见下方读回。")
         readings = (
             "— V" if v is None else f"{v / 1000:.2f} V",
@@ -1777,9 +1929,8 @@ class Window(QMainWindow):
         self.protection_hint.setText(hint)
         self.protection_hint.setVisible(bool(hint))
 
-    @staticmethod
-    def load_value(widget, value):
-        if value is not None and not widget.hasFocus():
+    def load_value(self, widget, value):
+        if value is not None and widget not in self.edits and round(widget.value() * 1000) != value:
             with QSignalBlocker(widget):
                 widget.setValue(value / 1000)
 
@@ -1858,6 +2009,8 @@ def start_pc_handoff(window, handoff, app):
             window.announce("升级未能完成，已恢复可运行的客户端。", True)
         else:
             window.announce("客户端升级完成。")
+        if not was_cleaning and window.info:
+            window.update_sampling()
 
     def ready(error):
         nonlocal acknowledged

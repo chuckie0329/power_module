@@ -3,7 +3,7 @@ from pathlib import Path
 import hashlib
 import json
 import re
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -14,6 +14,15 @@ def crc16(data):
         for _ in range(8):
             value = (value >> 1) ^ 0xa001 if value & 1 else value >> 1
     return value
+
+
+def local_link_path(link):
+    # Split before decoding so an escaped %23 stays part of the filename.
+    parts = urlsplit(link)
+    if parts.scheme or parts.netloc or not parts.path:
+        return None
+    return unquote(parts.path)
+
 
 def main():
     document = ROOT / 'docs' / 'Type-C可调直流电源详细设计书.md'
@@ -58,8 +67,8 @@ def main():
                     depth -= 1
                 cursor += 1
             assert depth == 0, (path.name, 'unclosed link')
-            link = unquote(content[start:cursor-1])
-            if '://' in link or link.startswith('#'):
+            link = local_link_path(content[start:cursor-1])
+            if link is None:
                 continue
             assert (path.parent / link).is_file(), (path.name, link)
             link_count += 1

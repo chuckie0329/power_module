@@ -118,7 +118,7 @@ def _remove_exact(path, identity):
     try:
         handle = _file(path, 0x00010080, 1)
     except FileNotFoundError:
-        return
+        return False
     try:
         if _identity(handle) != identity:
             raise ValueError("旧文件已变更，未删除。")
@@ -127,6 +127,7 @@ def _remove_exact(path, identity):
             handle, 4, ctypes.byref(delete), ctypes.sizeof(delete),
         ):
             raise _winerror()
+        return True
     finally:
         _close(handle)
 
@@ -212,6 +213,8 @@ def _exe():
 class Session:
     folder: Path
     process: subprocess.Popen
+    staged: dict | None = None
+    aborted: bool = False
 
     def commit(self):
         if (self.process.poll() is not None or not (self.folder / "helper-ready").is_file()
@@ -221,15 +224,29 @@ class Session:
         _mark(self.folder, "commit")
 
     def abort(self):
-        try:
-            _mark(self.folder, "abort")
-        except OSError:
-            pass
-        try:
-            self.process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
+        if self.aborted:
             return
-        _clear_tx(self.folder)
+        self.aborted = True
+        try:
+            # The helper checks for existence only. Record its outer process
+            # too, as a slow PyInstaller startup may not have written worker.json.
+            with (self.folder / "abort").open("x", encoding="ascii") as marker:
+                if self.staged is not None:
+                    json.dump(dict(pid=self.process.pid, files=self.staged), marker)
+        except OSError:
+            return
+        # The GUI can request cancellation while the helper still owns its
+        # image. Do not block it on exit or on hashing two large files.
+        from threading import Thread
+        Thread(target=self._finish_abort, name="PowerModule update cancellation", daemon=True).start()
+
+    def _finish_abort(self):
+        try:
+            self.process.wait(timeout=TIMEOUT)
+            _retry_aborted(self.folder)
+        except (subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError, RuntimeError):
+            # The next startup or preflight will retry from the marker.
+            pass
 
 
 CANONICAL = "PowerModule-PC.exe"
@@ -354,6 +371,81 @@ def _running(pid):
         _close(handle)
 
 
+_STAGED = ("candidate.exe", "helper.exe", "request.json")
+
+
+def _retry_aborted(folder):
+    """Release a cancelled, pre-swap slot only after both helper processes exit."""
+    if folder != _outgoing(folder.parent, PC_VERSION) or not _plain_directory(folder):
+        return
+    directory = folder.stat()
+    marker = folder / "abort"
+    if not marker.is_file():
+        return
+    marker_id = _path_identity(marker)
+    with marker.open(encoding="ascii") as source:
+        content = source.read(4097)
+    if len(content) > 4096:
+        return
+    names = {entry.name for entry in folder.iterdir()}
+    # In particular, never try to recover a commit, backup, rollback, or an
+    # unknown file. The atomic mkdir still reserves a live or empty slot.
+    if "abort" not in names or names - {*_STAGED, "worker.json", "helper-ready", "abort"}:
+        return
+    files = None
+    if content:
+        record = json.loads(content)
+        if not isinstance(record, dict) or _running(record["pid"]):
+            return
+        files = record["files"]
+        if not isinstance(files, dict) or set(files) != set(_STAGED):
+            return
+    elif names != {"abort"} and "worker.json" not in names:
+        # Old, empty cancellation flags had no launcher PID. Without a
+        # worker identity it may still be starting.
+        return
+    verified = {}
+    for name in names - {"abort"}:
+        identity = _path_identity(folder / name)
+        if files is not None and name in files and tuple(files[name]) != identity:
+            return
+        verified[name] = identity
+    if verified:
+        payload = _valid_tx(folder, folder.parent)
+        old = folder.parent / CANONICAL
+        if (payload["old_version"] != PC_VERSION or _path_identity(old) != tuple(payload["identity"])
+                or not _predecessor(old, PC_VERSION, payload["version"])):
+            return
+        if "worker.json" in verified:
+            with (folder / "worker.json").open(encoding="ascii") as source:
+                pid = source.read(11)
+            if not re.fullmatch("[0-9]{1,10}", pid) or _running(int(pid)):
+                return
+        if "helper-ready" in verified and (folder / "helper-ready").stat().st_size:
+            return
+        for name in ("helper.exe", "candidate.exe"):
+            if name in verified:
+                _verify_binary(folder / name, payload["digest"], payload["version"])
+    if (not _plain_directory(folder) or _path_identity(marker) != marker_id
+            or {entry.name for entry in folder.iterdir()} != names):
+        return
+    # Keep the request for validating a partially completed cleanup. Only
+    # the caller that deleted the marker may release the directory, so a
+    # concurrent startup cannot remove the next launcher's new reservation.
+    for name in ("helper.exe", "candidate.exe", "helper-ready", "worker.json", "request.json"):
+        if name in verified:
+            _remove_exact(folder / name, verified[name])
+    if _remove_exact(marker, marker_id):
+        try:
+            folder.rmdir()
+        except OSError:
+            # A directory handle held by an indexer can outlive the final
+            # file. Keep this empty slot distinguishable from a new mkdir.
+            if (_plain_directory(folder) and os.path.samestat(directory, folder.stat())
+                    and not any(folder.iterdir())):
+                _mark(folder, "abort")
+
+
 def _retry_completed(folder):
     """Reap only the recorded files of a finished, inactive installation."""
     marker = folder / "success"
@@ -432,8 +524,11 @@ def clean_completed_updates(old):
         return
     for folder in [old.parent / TX_DIR, *folders]:
         try:
-            if folder.name != TX_DIR and version_key(folder.name[len(TX_DIR) + 1:]) >= version_key(PC_VERSION):
-                continue  # Never touch the directory reserved by this running version.
+            if folder == _outgoing(old.parent, PC_VERSION):
+                _retry_aborted(folder)
+                continue
+            if folder.name != TX_DIR and version_key(folder.name[len(TX_DIR) + 1:]) > version_key(PC_VERSION):
+                continue
             if not _plain_directory(folder):
                 continue
             if not any(folder.iterdir()):
@@ -486,7 +581,8 @@ def launch(new_path, expected_sha256, expected_version, resume=None):
                 "pid": os.getpid(), "identity": _path_identity(old), "digest": expected_sha256,
                 "version": expected_version, "old_version": PC_VERSION, "resume": resume,
             }), encoding="utf-8")
-            session = Session(folder, _spawn(helper, WORKER, folder))
+            staged = {name: _path_identity(folder / name) for name in _STAGED}
+            session = Session(folder, _spawn(helper, WORKER, folder), staged)
             deadline = monotonic() + TIMEOUT
             while monotonic() < deadline:
                 if session.process.poll() is not None:
@@ -500,11 +596,7 @@ def launch(new_path, expected_sha256, expected_version, resume=None):
     except BaseException:
         if session is not None:
             session.abort()
-            try:
-                session.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-        if created and (session is None or session.process.poll() is not None):
+        elif created:
             _clear_tx(folder)
         raise
     finally:
@@ -577,6 +669,10 @@ def run_upgrade_worker():
         while monotonic() < deadline and not (folder / "abort").exists():
             if _exited(predecessor):
                 if not (folder / "commit").is_file():
+                    # The old GUI exited unexpectedly before handing off.
+                    # Leave a cancellation record instead of blocking all
+                    # subsequent upgrades from the same installed version.
+                    _mark(folder, "abort")
                     return 1
                 old_released = True
                 break

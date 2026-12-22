@@ -4,9 +4,10 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pc_client import pc_upgrade as h
 
@@ -23,10 +24,11 @@ def portable_remove(path, identity):
     try:
         current = portable_identity(path)
     except FileNotFoundError:
-        return
+        return False
     if current != identity:
         raise ValueError("File changed")
     path.unlink()
+    return True
 
 
 class UpgradeCleanupTests(TestCase):
@@ -64,6 +66,179 @@ class UpgradeCleanupTests(TestCase):
         h._record_success(folder, payload, sha256(backup.read_bytes()).hexdigest(),
                           h._path_identity(helper), 202)
         return folder
+
+    def aborted(self, *, legacy=False, ready=True):
+        folder = h._outgoing(self.root, h.PC_VERSION)
+        folder.mkdir()
+        for filename in ("candidate.exe", "helper.exe"):
+            (folder / filename).write_bytes(b"1.4.5")
+        payload = dict(pid=101, identity=h._path_identity(self.installed), old_version=h.PC_VERSION,
+                       version="1.4.5", digest=sha256(b"1.4.5").hexdigest(),
+                       resume=dict(mode="usb", target="COM23", device_id="private-id"))
+        (folder / "request.json").write_text(json.dumps(payload), encoding="utf-8")
+        if ready:
+            (folder / "worker.json").write_text("303", encoding="ascii")
+            h._mark(folder, "helper-ready")
+        if legacy:
+            h._mark(folder, "abort")
+        else:
+            proc = Mock(pid=202)
+            proc.wait.side_effect = subprocess.TimeoutExpired("test", 3)
+            session = h.Session(folder, proc, {name: h._path_identity(folder / name) for name in h._STAGED})
+            with patch("threading.Thread") as worker:
+                session.abort()
+                session.abort()
+                worker.return_value.start.assert_called_once_with()
+            proc.wait.assert_not_called()  # the UI never waits for helper exit
+            session._finish_abort()
+            self.assertNotIn("private-id", (folder / "abort").read_text("ascii"))
+        return folder
+
+    def test_cancelled_launch_releases_slot_after_both_helpers_exit(self):
+        folder = self.aborted()
+        original = set(folder.iterdir())
+        for pid in (202, 303):
+            self.running.side_effect = lambda n: n == pid
+            with self.assertRaises(ValueError):
+                h.verify_predecessor("1.4.5")
+            self.assertEqual(set(folder.iterdir()), original)
+        self.running.side_effect = None
+        h.verify_predecessor("1.4.5")
+        self.assertFalse(folder.exists())
+        folder.mkdir()
+        # A cancelled session's delayed second cleanup must not reap the
+        # next launcher before it has had time to write its own files.
+        h.clean_completed_updates(self.installed)
+        self.assertTrue(folder.exists())
+
+    def test_launch_abort_cleanup_and_second_launch_use_separate_reservations(self):
+        staging = self.root / ".PowerModule-download-test"
+        staging.mkdir()
+        asset = staging / "PowerModule-PC-v1.4.5.exe"
+        asset.write_bytes(b"1.4.5")
+        digest = sha256(asset.read_bytes()).hexdigest()
+        if os.name != "nt":
+            self.enterContext(patch.object(h, "_file", side_effect=lambda path, *_: path))
+            self.enterContext(patch.object(h, "_identity", side_effect=portable_identity))
+            self.enterContext(patch.object(h, "_close"))
+
+        def spawn(helper, flag, folder):
+            self.assertEqual(helper, folder / "helper.exe")
+            self.assertEqual(flag, h.WORKER)
+            (folder / "worker.json").write_text("303", "ascii")
+            h._mark(folder, "helper-ready")
+            proc = Mock(pid=202)
+            proc.poll.return_value = None
+            return proc
+
+        with patch.object(h, "_spawn", side_effect=spawn), patch("threading.Thread") as worker:
+            first = h.launch(asset, digest, "1.4.5")
+            first.abort()
+            worker.call_args.kwargs["target"]()
+            self.assertFalse(first.folder.exists())
+            second = h.launch(asset, digest, "1.4.5")
+            first.abort()
+            self.assertFalse((second.folder / "abort").exists())
+            second.commit()
+            self.assertTrue((second.folder / "commit").exists())
+
+    def test_slow_outer_process_with_no_worker_yet_still_reserves_slot(self):
+        folder = self.aborted(ready=False)
+        self.running.return_value = True
+        h.clean_completed_updates(self.installed)
+        self.assertTrue((folder / "abort").is_file())
+        self.running.return_value = False
+        h.clean_completed_updates(self.installed)
+        self.assertFalse(folder.exists())
+
+    def test_legacy_abort_marker_and_verified_stale_worker_do_not_block_retries(self):
+        folder = h._outgoing(self.root, h.PC_VERSION)
+        folder.mkdir()
+        h._mark(folder, "abort")
+        h.verify_predecessor("1.4.5")
+        self.assertFalse(folder.exists())
+        self.aborted(legacy=True)
+        h.verify_predecessor("1.4.5")
+        self.assertFalse(folder.exists())
+        self.aborted(legacy=True, ready=False)
+        with self.assertRaises(ValueError):
+            h.verify_predecessor("1.4.5")
+        self.assertTrue((folder / "helper.exe").exists())
+
+    def test_ambiguous_abort_and_rollback_are_preserved(self):
+        folder = self.aborted()
+        for flag in ("previous.exe", "commit", "ready", "recovered", "rejected", "success", "my-note"):
+            with self.subTest(flag=flag):
+                (folder / flag).write_bytes(b"preserve")
+                original = set(folder.iterdir())
+                h.clean_completed_updates(self.installed)
+                self.assertEqual(set(folder.iterdir()), original)
+                self.assertEqual((folder / flag).read_bytes(), b"preserve")
+                (folder / flag).unlink()
+        replacement = self.root / "changed.exe"
+        replacement.write_bytes(b"1.4.5")
+        replacement.replace(folder / "helper.exe")
+        original = set(folder.iterdir())
+        h.clean_completed_updates(self.installed)
+        self.assertEqual(set(folder.iterdir()), original)
+
+    def test_locked_candidate_preserves_request_for_next_cleanup(self):
+        folder = self.aborted()
+        remove = h._remove_exact
+
+        def remove_unlocked(path, identity):
+            if path.name == "candidate.exe":
+                raise PermissionError("locked")
+            return remove(path, identity)
+
+        with patch.object(h, "_remove_exact", side_effect=remove_unlocked):
+            h.clean_completed_updates(self.installed)
+        self.assertFalse((folder / "helper.exe").exists())
+        self.assertTrue((folder / "abort").exists())
+        self.assertTrue((folder / "request.json").exists())
+        h.verify_predecessor("1.4.5")
+        self.assertFalse(folder.exists())
+
+    def test_directory_lock_after_last_file_is_retryable(self):
+        folder = self.aborted()
+        with patch.object(Path, "rmdir", side_effect=PermissionError("indexing")):
+            h.clean_completed_updates(self.installed)
+        self.assertEqual(list(folder.iterdir()), [folder / "abort"])
+        h.verify_predecessor("1.4.5")
+        self.assertFalse(folder.exists())
+
+    def test_crashed_predecessor_is_cancelled_by_worker_before_swap(self):
+        folder = self.aborted(legacy=True, ready=False)
+        (folder / "abort").unlink()
+        helper = folder / "helper.exe"
+        close, old_process = h._close, object()
+        with patch.object(h.sys, "argv", [str(helper), h.WORKER, str(folder)]), \
+                patch.object(h, "PC_VERSION", "1.4.5"), patch.object(h, "_exe", return_value=helper), \
+                patch.object(h, "_same_process_path", return_value=old_process), \
+                patch.object(h, "_exited", return_value=True), \
+                patch.object(h, "_close", side_effect=lambda p: None if p is old_process else close(p)), \
+                patch.object(h, "_replace_with_backup") as swap:
+            self.assertEqual(h.run_upgrade_worker(), 1)
+            swap.assert_not_called()
+        self.assertTrue((folder / "abort").is_file())
+        self.assertEqual(self.installed.read_bytes(), b"1.4.4")
+        h.verify_predecessor("1.4.5")
+        self.assertFalse(folder.exists())
+
+    def test_invalid_worker_and_replaced_installation_block_aborted_cleanup(self):
+        folder = self.aborted()
+        original = set(folder.iterdir())
+        for invalid in ("", "123xyz", "0", "1" * 11):
+            (folder / "worker.json").write_text(invalid, "ascii")
+            with patch.object(h, "_running", side_effect=lambda n: n <= 0):
+                h.clean_completed_updates(self.installed)
+            self.assertEqual(set(folder.iterdir()), original)
+        (folder / "worker.json").write_text("303", "ascii")
+        replacement = self.root / "replacement.exe"
+        replacement.write_bytes(self.installed.read_bytes())
+        replacement.replace(self.installed)
+        h.clean_completed_updates(self.installed)
+        self.assertEqual(set(folder.iterdir()), original)
 
     def test_cleanup_handles_fixed_and_versioned_transactions_without_retaining_device_info(self):
         folders = [self.completed(fixed=True), self.completed()]

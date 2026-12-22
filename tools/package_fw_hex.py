@@ -18,6 +18,28 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def verify_partitions(table, image_size):
+    entries = {}
+    for i in range(0, len(table) - 31, 32):
+        magic, kind, subtype, addr, size = unpack_from("<HBBII", table, i)
+        if magic != 0x50aa:
+            break
+        require(size > 0 and 0x9000 <= addr < addr + size <= 0x400000,
+                f"Partition outside the ESP32 flash layout at {addr:#x}")
+        require((kind, subtype) not in entries, f"Duplicate partition {(kind, subtype)}")
+        entries[(kind, subtype)] = (addr, size)
+    end = 0
+    for addr, size in sorted(entries.values()):
+        require(addr >= end, f"Overlapping partitions at {addr:#x}")
+        end = addr + size
+    for slot in (0, 1):
+        expected = (0x10000 + slot * APP_SLOT_SIZE, APP_SLOT_SIZE)
+        require(entries.get((0, 0x10 + slot)) == expected, f"Unexpected OTA slot {slot} partition")
+        require(image_size <= expected[1], f"Application too large for OTA slot {slot}")
+    require(entries.get((1, 0)) == (0xe000, 0x2000), "Unexpected OTA metadata partition")
+    require(entries.get((1, 2)) == (0x9000, 0x5000), "Unexpected NVS partition")
+
+
 def package(build, app, version, output, expected_sha=None):
     build = Path(build)
     args = shlex.split((build / "flash_args").read_text(encoding="ascii"))
@@ -35,16 +57,7 @@ def package(build, app, version, output, expected_sha=None):
     for offset, data in chunks.items():
         require(bool(data) and offset + len(data) <= MAX_END[offset], f"Invalid segment bounds at {offset:#x}")
     require(chunks[0x1000][0] == 0xe9, "Invalid second-stage ESP32 bootloader")
-    entries = {}
-    table = chunks[0x8000]
-    for i in range(0, len(table) - 31, 32):
-        magic, kind, subtype, addr, size = unpack_from("<HBBII", table, i)
-        if magic != 0x50aa:
-            break
-        entries[(kind, subtype)] = (addr, size)
-    require(entries.get((0, 0x10)) == (0x10000, APP_SLOT_SIZE), "Unexpected OTA slot 0 partition")
-    require(entries.get((1, 0)) == (0xe000, 0x2000), "Unexpected OTA metadata partition")
-    require(entries.get((1, 2)) == (0x9000, 0x5000), "Unexpected NVS partition")
+    verify_partitions(chunks[0x8000], len(image.data))
     merged = IntelHex()
     for offset, data in chunks.items():
         merged.frombytes(data, offset=offset)

@@ -139,13 +139,19 @@ class McpControl(QObject):
     def status(self):
         w = self.window
         self.tick()
-        connected = bool(w.info) and not w.ble_recovering
-        fresh = (connected and time.monotonic() - w.last_receipt < 6
+        client = w.worker.client
+        # The GUI's disconnect signal can lag transport teardown by several seconds.
+        connected = (bool(w.info) and not w.ble_recovering and client.ready
+                     and client.link is not None and client.link is not client.lost_link
+                     and not client.closing and not client.recovery_task
+                     and client.info.get("device_id") == w.info.get("device_id"))
+        fresh = (connected and time.monotonic() - min(w.last_receipt, client.state_received) < 6
                  and w.state.get("measured", {}).get("fresh") is True)
         return {"connected": connected, "fresh": fresh, "device_id": w.info.get("device_id") if connected else None,
                 "firmware": w.info.get("firmware") if connected else None,
                 "transport": w.kind if connected else None,
-                "control_enabled": self.armed(), "device_busy": bool(w.jobs) or w.pc_handoff,
+                "control_enabled": connected and self.armed(),
+                "device_busy": bool(w.jobs) or w.pc_handoff or client.unanswered_ble_request is not None,
                 "relay_bindings": dict(zip(("K1", "K2"), w.relay_names.bindings)),
                 "state": {key: w.state[key] for key in ("state_rev", "mode", "applied", "measured", "protection", "fault")
                           if fresh and key in w.state}}
@@ -198,6 +204,10 @@ class McpControl(QObject):
         if self.ready_key() != plan.connection or basis(w.state) != plan.state or w.relay_names != plan.config:
             self.plans.pop(plan_id, None)
             raise ToolError("Connection, bindings or applied settings changed. Preview again.")
+        if (w.worker.client.unanswered_ble_request is not None
+                and not (plan.kind == "preview_output" and plan.steps[0].output is False)):
+            self.plans.pop(plan_id, None)
+            raise ToolError("Waiting for BLE command readback. Preview again after confirmation.")
         if plan.kind == "preview_sequence":
             try:
                 current = resolve_steps(w.sequence_store.load(plan.name), w.relay_names)
