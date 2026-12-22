@@ -96,8 +96,8 @@ PC 自动切换需要 Windows 正式 EXE 及可写的客户端目录；源码模
 
 客户端 v1.4.4 会在中止升级后检查辅助进程是否已退出。确认尚未替换程序且文件身份一致时，自动清理该次中止留下的临时文件。已有备份、替换已提交或文件来源不明时会保留现场。请勿批量删除升级目录。固件升级后若未能确认新版本启动，客户端会关闭待确认的连接，请核对设备当前的固件版本和输出状态。
 
-[firmware-bin]: https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.8/PowerModule-ESP32.bin
-[firmware-hex]: https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.8/PowerModule-ESP32.hex
+[firmware-bin]: https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.9/PowerModule-ESP32.bin
+[firmware-hex]: https://github.com/chuckie0329/power_module/releases/download/fw-v1.2.9/PowerModule-ESP32.hex
 
 2026-11-21 在实机上用同一份 660944 字节的 v1.2.0 镜像验证升级。COM4 从 app0 切换到 app1，含重启和确认用时 60.9 秒。BLE 从 app1 切换到 app0，用时 141.7 秒。中途取消、校验失败和 BLE 断开均保留了原启动分区。另一次启动到 app1 后省略客户端确认，设备约两分钟后自动回到 app0，主输出读回关闭。
 

@@ -2,11 +2,11 @@
   "schema": 1,
   "kind": "pc",
   "stable": {
-    "version": "1.4.3",
+    "version": "1.4.4",
     "target": "windows-x64",
-    "url": "https://github.com/chuckie0329/power_module/releases/download/pc-v1.4.3/PowerModule-PC.exe",
-    "sha256": "1c15d233562155a7e531e4d857ea5762f8f1e0635418dc33c9522991f93db570",
-    "size": 39079646,
-    "notes": "升级成功后自动清理临时文件，文件被占用时稍后重试。旧备份不再占用下一次升级目录。旧版若提示未完成升级，请退出后将 v1.4.3 手动安装到新目录。无需升级固件。"
+    "url": "https://github.com/chuckie0329/power_module/releases/download/pc-v1.4.4/PowerModule-PC.exe",
+    "sha256": "b146452d7f0cfd7d251194a4fadf2a83ec6d29f60ff23765c9a527f8c6658511",
+    "size": 39096304,
+    "notes": "修复开关误操作、过期设定和时序停止后误发命令。改进 BLE 应答超时恢复、中止升级后的清理和曲线保存。建议先升级客户端，再升级固件 v1.2.9。"
   }
 }
